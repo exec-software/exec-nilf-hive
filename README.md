@@ -276,6 +276,36 @@ a concurrent writer between the final check and rename. A new sibling name
 is created exclusively. The CLI previews changes unless given `-o` or
 `--apply`. Use `--raw FILE` for uninterpreted literal data.
 
+When you know a constant but its ID may have changed during regeneration,
+look it up in a single function. The following query returns
+`{"function":"main","ids":[2],"total":1,"truncated":false}`.
+
+```sh
+python3 -m hive hive/samples/04-multiply.hvb main --find-int 7
+```
+
+`--find-int` is read-only. It returns the first 32 matches by default.
+`--skip` and `--limit` count matches in wire order. Use `--limit 0` for
+the total alone. In Python, query any supported scalar or prepare a
+checked edit directly.
+
+```python
+from hive import Source
+
+src = Source("hive/samples/04-multiply.hvb")
+assert src.literal_ids("main", 7) == (2,)
+candidate = src.edit_literal("main", 7, 12)
+assert candidate.literal_ids("main", 12) == (2,)
+```
+
+`literal_ids` includes nested regions. It distinguishes `True`, `1` and
+`1.0`, and preserves the sign of floating-point zero. Strings use UTF-8.
+Pass bytes to match arbitrary text payloads. A query returns IDs only.
+`edit_literal` raises `ValueError` if zero or multiple nodes match. In
+that case inspect the IDs and use `edit` to choose an explicit target.
+To publish a successful edit, use `candidate.save()` or pass the candidate
+to a live session's `apply` method.
+
 `probe` compiles a fresh debug artifact and reads the VM immediately before
 the selected instruction. Probe a consumer to see a producer's result.
 The same API accepts `source="imported.ny", line=12` or a Matrix path.
@@ -480,6 +510,24 @@ capture private for analysis. A summary cannot be ranked, filtered or
 compared as a full capture. Measurements can still reveal workload size
 and behavior. Review them before sharing. Running a program with
 `--summary` gives it the same file access as a regular capture.
+
+### Find the cost of a whole graph function
+
+A hot loop may spread its work over many sites. Group by file and function
+before deciding which nodes to inspect. Compare two full captures even if
+regenerating the graph has changed the IDs inside a function.
+
+```sh
+nilprofile --read before.json --by-function --sort instructions --limit 5
+nilprofile --read after.json --compare before.json --by-function
+```
+
+Use `hive.profile.by_function(after, before=before)` in Python. Omit
+`before` for a single ranking. The `nil.profile-functions.v1` report
+includes the whole capture total and an `unattributed` subtotal for work
+outside graph nodes. Each function receives its own sites' costs. Work
+inside a callee belongs to that callee. A diff orders changed functions
+by absolute delta. Peak bytes cannot be summed across sites.
 
 ### Count calls after regenerating a graph
 

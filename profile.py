@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -492,6 +493,54 @@ def call_targets(report, *, before=None, function=None, limit=10):
             "total": len(rows), "truncated": len(rows) > limit, "targets": rows[:limit]}
 
 
+def by_function(report, *, before=None, sort=None, limit=10):
+    """Rank exclusive graph work by source file and function, independent of node IDs."""
+    if sort is None:
+        counts = isinstance(report, dict) and report.get("timing") is False
+        sort = "instructions" if counts or before is not None else "time"
+    if sort == "peak":
+        raise ValueError("per-site peaks cannot be added across a function")
+    metric = _metric(report, sort, limit)
+
+    def group(profile):
+        total = _counter(profile["totals"].get(metric))
+        groups = {}
+        # Validate the whole capture before grouping. Non-graph sites (host
+        # languages and VM work) are included in total and omitted by _index.
+        for (file, name, node), row in _index(profile, metric).items():
+            if not (isinstance(file, str) and file and isinstance(name, str) and name):
+                raise ValueError("invalid graph function identity")
+            _counter(node)
+            if row[metric]:
+                key = file, name
+                groups[key] = groups.get(key, 0) + row[metric]
+        return groups, total, total - sum(groups.values())
+
+    def values(previous, current):
+        if before is None:
+            return {metric: current}
+        return {"before": previous, "after": current, "delta": current - previous}
+
+    new, current, unassigned = group(report)
+    if before is None:
+        old, previous, prior_unassigned = {}, 0, 0
+        scores = new
+    else:
+        _metric(before, sort, limit)
+        if before["schema"] != report["schema"]:
+            raise ValueError("compare two live frames or two standalone captures")
+        old, previous, prior_unassigned = group(before)
+        scores = {key: new.get(key, 0) - old.get(key, 0) for key in old.keys() | new.keys()
+                  if old.get(key, 0) != new.get(key, 0)}
+    keys = heapq.nsmallest(limit, scores, key=lambda key: (-abs(scores[key]), key))
+    rows = [{"file": key[0], "function": key[1], **values(old.get(key, 0), new.get(key, 0))}
+            for key in keys]
+    return {"schema": "nil.profile-functions.v1", "capture": report["schema"],
+            "sort": sort, "metric": metric, **values(previous, current),
+            "unattributed": values(prior_unassigned, unassigned),
+            "total": len(scores), "truncated": len(scores) > limit, "functions": rows}
+
+
 def _save(path, report):
     # No program output, source payloads or invocation arguments are included.
     data = json.dumps(report, separators=(",", ":"), allow_nan=False).encode() + b"\n"
@@ -527,6 +576,8 @@ def main(argv=None, *, profiler=None):
     parser.add_argument("--graph-only", action="store_true", help="only rank sites with graph IDs")
     parser.add_argument("--by-target", action="store_true",
                         help="group call counts by the graph's target name, ignoring node IDs")
+    parser.add_argument("--by-function", action="store_true",
+                        help="sum an additive metric by graph file and function, showing other work separately")
     parser.add_argument("--function", help="only rank nodes of this graph function")
     parser.add_argument("--timeout", type=float, help="seconds per compile or run (default 180)")
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -534,7 +585,7 @@ def main(argv=None, *, profiler=None):
     parser.private_errors = "--summary" in argv[:cut]
     opts = parser.parse_args(argv[:cut])
     parser.private_errors = False
-    if opts.summary and (opts.sort or opts.limit is not None or opts.graph_only or opts.by_target
+    if opts.summary and (opts.sort or opts.limit is not None or opts.graph_only or opts.by_target or opts.by_function
                          or opts.function is not None or opts.compare):
         parser.error("--summary cannot filter, rank or compare sites")
     if opts.limit is None:
@@ -545,6 +596,10 @@ def main(argv=None, *, profiler=None):
         parser.error("provide one source entry or --read")
     if opts.compare is not None and opts.read is None:
         parser.error("--compare requires --read AFTER")
+    if opts.by_function and (opts.by_target or opts.graph_only or opts.function is not None):
+        parser.error("--by-function cannot be combined with --by-target, --graph-only or --function")
+    if opts.by_function and opts.sort == "peak":
+        parser.error("--by-function cannot sum per-site peaks")
     if opts.by_target and opts.sort not in (None, "calls"):
         parser.error("--by-target supports only --sort calls")
     if opts.counts_only and (opts.read is not None or opts.sort == "time"):
@@ -569,6 +624,9 @@ def main(argv=None, *, profiler=None):
         elif opts.by_target:
             result = call_targets(report, before=read(opts.compare) if opts.compare else None,
                                   limit=opts.limit, function=opts.function)
+        elif opts.by_function:
+            result = by_function(report, before=read(opts.compare) if opts.compare else None,
+                                 sort=opts.sort, limit=opts.limit)
         elif opts.compare is not None:
             result = compare(read(opts.compare), report, sort=opts.sort or "instructions",
                              limit=opts.limit, function=opts.function)
