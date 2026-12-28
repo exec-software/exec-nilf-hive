@@ -341,7 +341,8 @@ class FrameWindow:
     Query group="target" for measured calls by file, caller and target.
     For groups "origin" and "helper", pass origins={"scene.hvb": bound_map} or a tuple
     of maps per filename to cover several generated revisions.
-    Use paired=True to compare the same run numbers across a reload.
+    Use paired=True to compare the same run numbers across a reload and
+    rank work added and saved per group before averaging can cancel it.
     The caller is responsible for replaying equivalent inputs.
     Queries are passive and never rerun user code.
     """
@@ -446,6 +447,44 @@ def _aggregate(samples, generation, metric, group, budget):
     return info, costs, late
 
 
+def _paired_groups(previous, current, group, metric, limit, identity):
+    """Separate increases and decreases before combining runs or limiting rows."""
+    added, saved = {}, {}
+    other = dict(added=0, saved=0)
+    for old, new in zip(previous, current):
+        # Several sites can resolve to the same file or helper. Combine them
+        # within this pair first, so moved work inside a group cancels out.
+        deltas = {}
+        for sample, sign in ((old, -1), (new, 1)):
+            for key, value in _costs(sample, group, metric):
+                if value:
+                    deltas[key] = deltas.get(key, 0) + sign * value
+        remainder = new.totals[metric] - old.totals[metric] - sum(deltas.values())
+        other["added" if remainder > 0 else "saved"] += abs(remainder)
+        for key, delta in deltas.items():
+            if not delta:
+                continue
+            direction = added if delta > 0 else saved
+            amount = abs(delta)
+            total, runs, peak, run = direction.get(key, (0, 0, 0, 0))
+            if amount > peak:
+                peak, run = amount, new.run
+            direction[key] = total + amount, runs + 1, peak, run
+
+    def rank(direction):
+        total = sum(row[0] for row in direction.values())
+        keys = sorted(direction, key=lambda k: (-direction[k][0], k))[:limit]
+        rows = []
+        for key in keys:
+            amount, runs, peak, run = direction[key]
+            rows.append({**identity(key), "total": amount, "runs": runs,
+                         "max": peak, "max_run": run})
+        return dict(total=total, groups=len(direction), hotspots=rows,
+                    remainder=total - sum(row["total"] for row in rows))
+
+    return dict(added=rank(added), saved=rank(saved), unattributed=other)
+
+
 def _paired(previous, current, budget):
     """Compare each retained run with its counterpart in the preceding generation."""
     if [s.run for s in previous] != [s.run for s in current]:
@@ -524,6 +563,8 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
             raise ValueError("incompatible measurement modes across revisions")
         if paired:
             result["paired"] = _paired(previous, current, budget)
+            result["paired"]["groups"] = _paired_groups(
+                previous, current, group, metric, limit, identity)
         # Subtract in integer space so large counters that differ by one
         # remain distinguishable even if their displayed means round alike.
         old_n, new_n = len(previous), len(current)

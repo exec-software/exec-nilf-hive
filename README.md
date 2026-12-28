@@ -834,6 +834,29 @@ individual signed differences (current minus previous). With a budget,
 `report["paired"]["budget"]` also counts newly missed and recovered
 deadlines. The same query works on a saved `FrameWindow`.
 
+Two functions can exchange work on alternating ticks while every frame
+total and both function means stay flat. For the selected metric and
+grouping, check each direction separately.
+
+```python
+report = vm.profile(frames=120, group="function", sort="instructions", paired=True)
+groups = report["paired"]["groups"]
+for side in ("added", "saved"):
+    for row in groups[side]["hotspots"]:
+        print(side, row["function"], row["total"], row["runs"], row["max_run"])
+```
+
+Within each pair, work is first combined by the requested identity.
+For instance, moving a line inside a helper can change the origin
+ranking while the helper totals stay level. A missing group costs zero.
+Each side counts positive magnitudes. Its `hotspots` give the sum, the
+number of affected runs, the largest change (`max`) and the earliest
+run with that change (`max_run`). A group can appear on both sides.
+The query's `limit` applies independently to each side. Add its
+`remainder` to the listed totals to recover `total`. Include
+`groups["unattributed"][side]` separately when reconciling to the frame
+delta. Changing attribution can move cost between these buckets.
+
 Rank by `time`, `instructions`, `allocated`, `objects`, `calls`, `raises`,
 `rethrows` or `errors`. The default is instruction time for timed
 profiles and instructions for `profile="counts"`. Function rankings
