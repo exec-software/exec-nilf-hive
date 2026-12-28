@@ -58,6 +58,39 @@ value-returning functions default to i32. A missing result defaults to void.
 Write a NIL type as a string annotation, for example `x: "i64"` and
 `-> "i64"`. Use `@fn(public=True)` for module exports.
 
+Use `@fn(defer=True)` to declare a graph before its helpers. Define the
+helpers before calling `unit(...)` or `bytes(...)`. A call to a graph
+without a result annotation can trigger earlier tracing to infer its
+result. Annotate recursive results explicitly, including `-> None` for
+void. A successful trace is cached. On failure, inspect
+`TraceError.diagnostic` for the graph, helper, operation, path and line,
+fix the binding and try again. The original exception is its cause.
+
+```python
+from hive import fn, layout, unit, writer
+
+stroke = layout("i32", "i32", "i32", "rgb")
+
+@fn(defer=True)
+def draw(out: "array<i32>", at, color) -> int:
+    rows = writer(out, stroke, start=at)
+    dot(rows, color)
+    return rows.used
+
+def dot(rows, color):
+    rows.emit(7, 12, 1, color)
+
+graph = unit(draw)
+```
+
+Here `dot` is a Python helper that builds operations in `draw`. The
+caller supplies a writable array. The default cursor is zero. Both
+`start` and `used` count elements, including the prefix. The writer checks
+alignment, remaining capacity and field ranges before storing any part
+of each record. RGB is packed from 0 through 0xFFFFFF. Invalid literals
+fail during authoring. An invalid cursor, runtime field or short buffer
+sets `used` to -1 and all later emits leave the array alone.
+
 Operations on host literals alone fold in Python. Use `current()(6) * 7`
 to keep both literals independently editable. Runtime branch and loop
 bodies are callbacks to `branch(test, yes, no)` and `loop(body)`.
@@ -557,7 +590,7 @@ Djinn project session. The VM measures one run at a time. At each
 generation and run. Saving an invalid edit leaves the last report intact.
 A new accepted image discards any unfinished interval. A frame that terminates
 before reaching a waiting point has no report. Use a standalone capture to
-investigate terminal errors, retained memory or peak allocation.
+investigate terminal errors, per-site retained memory or peak allocation.
 
 This example assumes the `demo.hvb` from the first section. It warms up
 the VM, changes one coefficient and compares the two runs. The result
@@ -597,6 +630,55 @@ control traffic. The last instruction of a normal return is counted but
 untimed. A cold start can also include VM entry work and initialization.
 Treat timing as instrumented elapsed time. For repeatable comparisons
 prefer warm frames and instruction counts.
+
+### Measure a window of runs
+
+The completed mapping is also callable. A query reads a snapshot and
+executes no guest code. For example, inside a profiled session after
+`live.wait()`, measure 24 warm runs.
+
+```python
+vm = live.vm
+for _ in range(24):
+    vm.rerun()
+window = vm.profile(frames=24, group="function", budget_ms=1000/24,
+                    sort="instructions")
+print(window["metrics"]["elapsed_ns"], window["missed"])
+print(window["missed_hotspots"])
+print(window.get("changes", []))
+```
+
+`vm.profile_frames(...)` is equivalent and raises before the first
+completed profile. A saved reference keeps its original window. To query
+full JSON captures offline, create `hive.FrameWindow()`, call its
+`record(report)` in run order and query the window with the same options.
+Keep captures from one VM together. Run numbers must be consecutive
+within each generation. Rejected edits add no frames.
+
+The `nil.frame-window.v1` result reports the actual frame count, run
+range, mean, maximum and nearest-rank p50, p95 and p99 per metric.
+Up to 120 recent frames are available in each of the current and prior
+generations. Large graphs can shorten the window. The default comparison
+uses per-frame means for the same file and function across consecutive
+generations. A renamed function appears as removal and addition.
+Use `compare=False` for only the current generation.
+
+Rank by `time`, `instructions`, `allocated`, `objects`, `calls`, `raises`,
+`rethrows` or `errors`. The default is instruction time for timed
+profiles and instructions for `profile="counts"`. Function rankings
+put unlabelled work into `unattributed`. Use `group="file"` to include
+Ny and Matrix sources by path. The default limit is 10 groups, up to 128.
+Missed hotspots rank work during runs strictly over budget. They show
+where work happened, without assigning cause.
+
+The optional `boundary` fields measure elapsed VM wall time in nanoseconds,
+logical heap bytes and blocks at completion, and collections during the
+run. Elapsed time includes acknowledgment and probes, excluding parked
+time, the heap scan and publication. Both timing modes record it. Heap
+readings include blocks awaiting collection and exclude host overhead.
+Older profiles without these fields support rankings without a budget.
+An incomplete, truncated or unresolved capture remains readable, but
+cannot participate in a window.
 
 The live meter tracks at most 16,384 source locations and 1 MiB of distinct
 source paths. When `truncated` is true in a full frame, its totals describe

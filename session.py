@@ -79,6 +79,9 @@ class LiveSession:
         self._profiling = profile
         self._profile_rows = []
         self.profile = None
+        if profile:
+            from .frames import FrameWindow
+            self._history = FrameWindow()
         self.pid = self.probe = self.status = self.last = self.state = None
         self.generation = self.run = 0
         self._at_boundary = False
@@ -156,6 +159,12 @@ class LiveSession:
         from .ui import Controls
         return Controls(self)
 
+    def profile_frames(self, **options):
+        """Summarize recorded frames without executing or resuming the program."""
+        if self.profile is None:
+            raise RuntimeError("enable profile=True or 'counts' and wait for a completed frame")
+        return self.profile(**options)
+
     def _record(self, event):
         kind = event["event"]
         pid = event.get("pid")
@@ -201,7 +210,7 @@ class LiveSession:
                         header.get("timing", True) is not timed or
                         any(header.get(k) != event[k] for k in ("pid", "generation", "run"))):
                     raise LiveError({"message": "incomplete live profile"})
-                self.profile = {**header, "sites": self._profile_rows}
+                self.profile = self._history.record({**header, "sites": self._profile_rows})
                 self._profile_rows = []
             self._at_boundary = True
         elif kind in ("state_snapshot", "ui_result", "rerun_rejected", "state_rejected", "ui_rejected"):

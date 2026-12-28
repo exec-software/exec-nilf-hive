@@ -1,0 +1,245 @@
+"""Bounded, read-only queries over completed live VM profiles."""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+
+# Bound both the number of frames and the cost of unusually wide images.
+_MAX_FRAMES = 120
+_MAX_SITES = 16384
+_MAX_GROUPS = 65536
+_MAX_NAMES = 4 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _Sample:
+    run: int
+    totals: dict
+    groups: dict
+    names: int
+    error: str = ""
+
+
+def _collapse(report):
+    from .profile import _BOUNDARY_FIELDS, _counter, _index, summary
+
+    # Check every original counter, including rows outside the requested
+    # ranking. A compact report must never mistake missing sites for zero.
+    if len(report["sites"]) > _MAX_SITES:
+        raise ValueError("too many live frame sites")
+    totals = summary(report)["totals"]
+    _index(report, "instructions")
+    groups = {}
+    names = 0
+    for row in report["sites"]:
+        if (row["errors"] != row["raises"] + row["rethrows"] or
+                ("calls" in totals and row["calls"] > row["instructions"])):
+            raise ValueError("inconsistent frame site counters")
+        file = row["file"]
+        name = row["function"] if row["id"] is not None else None
+        if not isinstance(file, str) or not file:
+            raise ValueError("invalid frame source")
+        if row["id"] is not None:
+            _counter(row["id"])
+            if not isinstance(name, str) or not name:
+                raise ValueError("invalid frame function")
+        key = file, name
+        if key not in groups:
+            groups[key] = dict.fromkeys(totals, 0)
+            names += len(file.encode()) + len((name or "").encode())
+            if names > _MAX_NAMES or len(groups) > _MAX_GROUPS:
+                raise ValueError("frame groups exceed the history limit")
+        costs = groups[key]
+        for metric in costs:
+            costs[metric] += row[metric]
+    if "boundary" in report:
+        totals.update({k: _counter(report["boundary"].get(k)) for k in _BOUNDARY_FIELDS})
+    totals["untimed_instructions"] = report["untimed_instructions"]
+    return _Sample(report["run"], totals, groups, names)
+
+
+class _Frames:
+    """One generation. Never retain the full per-node reports."""
+
+    def __init__(self):
+        self.samples = deque()
+        self.groups = self.names = 0
+
+    def add(self, sample):
+        self.samples.append(sample)
+        self.groups += len(sample.groups)
+        self.names += sample.names
+        while (len(self.samples) > _MAX_FRAMES or self.groups > _MAX_GROUPS
+               or self.names > _MAX_NAMES):
+            old = self.samples.popleft()
+            self.groups -= len(old.groups)
+            self.names -= old.names
+
+
+class _Completed(dict):
+    """The v1 mapping remains serializable. Query the window as it was at receipt."""
+
+    def __init__(self, report, window):
+        super().__init__(report)
+        self._snapshot = window._snapshot()
+
+    def __call__(self, **options):
+        return _report(*self._snapshot, **options)
+
+
+class FrameWindow:
+    """Retain compact summaries of up to 120 runs per generation, including the prior one.
+
+    Feed saved, full frame profiles in VM order with record(). Or query a
+    profiled LiveSession directly with vm.profile(frames=120, budget_ms=16.67).
+    Queries are passive and never rerun user code.
+    """
+
+    def __init__(self):
+        self._pid = self._generation = None
+        self._current, self._previous = _Frames(), _Frames()
+
+    def record(self, report):
+        from .profile import FRAME_SCHEMA
+
+        if not isinstance(report, dict) or report.get("schema") != FRAME_SCHEMA:
+            raise ValueError("expected a live frame profile")
+        pid, generation, run = (report.get(k) for k in ("pid", "generation", "run"))
+        if any(type(n) is not int or n < 1 for n in (pid, generation, run)):
+            raise ValueError("invalid live frame identity")
+        if self._pid is not None:
+            if pid != self._pid or generation < self._generation:
+                raise ValueError("unrelated or stale live frame")
+            if generation == self._generation and run != self._current.samples[-1].run + 1:
+                raise ValueError("expected consecutive live runs")
+        if generation != self._generation:
+            # An accepted image can be superseded without producing a frame.
+            self._previous = self._current if self._generation == generation - 1 else _Frames()
+            self._pid, self._generation, self._current = pid, generation, _Frames()
+        try:
+            if report.get("status") != "completed":
+                raise ValueError("incomplete frame")
+            sample = _collapse(report)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            # Keep the original report readable for diagnosis, even if this
+            # interval cannot participate in a complete multi-frame result.
+            sample = _Sample(run, {}, {}, 0, str(exc) or "invalid frame")
+        self._current.add(sample)
+        return _Completed(report, self)
+
+    def _snapshot(self):
+        return self._pid, self._generation, tuple(self._current.samples), tuple(self._previous.samples)
+
+    def __call__(self, **options):
+        return _report(*self._snapshot(), **options)
+
+
+def _stats(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    return {"mean": sum(ordered) / n, "max": ordered[-1],
+            **{f"p{p}": ordered[(p * n - 1) // 100] for p in (50, 95, 99)}}
+
+
+def _aggregate(samples, generation, metric, group, budget):
+    if not samples:
+        raise ValueError("no completed frames")
+    fields = samples[-1].totals.keys()
+    costs, late = {}, {}
+    other = late_other = misses = 0
+    for sample in samples:
+        if sample.error:
+            raise ValueError(f"cannot summarize run {sample.run}: {sample.error}")
+        if sample.totals.keys() != fields:
+            raise ValueError("incompatible measurement modes in frame history")
+        if metric not in sample.totals:
+            raise ValueError(f"frames do not measure {metric}")
+        if budget is not None and "elapsed_ns" not in sample.totals:
+            raise ValueError("frame budgets require VM boundary measurements")
+        missed = budget is not None and sample.totals["elapsed_ns"] > budget
+        misses += missed
+        for (file, name), row in sample.groups.items():
+            value = row[metric]
+            if not value:
+                continue
+            if (group == "function" and name is None) or file == "<vm>":
+                other += value
+                if missed:
+                    late_other += value
+                continue
+            key = (file, name) if group == "function" else (file, None)
+            costs[key] = costs.get(key, 0) + value
+            if missed:
+                late[key] = late.get(key, 0) + value
+    info = {"generation": generation, "frames": len(samples), "first_run": samples[0].run,
+            "last_run": samples[-1].run, "unattributed": other,
+            "metrics": {k: _stats([s.totals[k] for s in samples]) for k in fields}}
+    if "elapsed_ns" in fields:
+        info["slowest_run"] = max(samples, key=lambda s: s.totals["elapsed_ns"]).run
+    if budget is not None:
+        info.update(missed=misses, missed_unattributed=late_other)
+    return info, costs, late
+
+
+def _report(pid, generation, current, previous, *, frames=120, group="function",
+            budget_ms=None, sort=None, limit=10, compare=True):
+    from .profile import SORTS
+
+    if type(frames) is not int or not 1 <= frames <= _MAX_FRAMES:
+        raise ValueError("frames must be an integer from 1 to 120")
+    if type(limit) is not int or not 1 <= limit <= 128:
+        raise ValueError("limit must be an integer from 1 to 128")
+    if group not in ("function", "file") or type(compare) is not bool:
+        raise ValueError("use group='function' or 'file' and a boolean compare")
+    if not current:
+        raise ValueError("no completed frames")
+    if sort is None:
+        sort = "time" if "ns" in current[-1].totals else "instructions"
+    if not isinstance(sort, str) or sort not in SORTS or sort in ("peak", "live"):
+        raise ValueError("rank by an additive frame metric")
+    metric = SORTS[sort]
+    budget = None
+    if budget_ms is not None:
+        if type(budget_ms) not in (float, int) or not 0.000001 <= budget_ms <= 1e12:
+            raise ValueError("budget_ms must be finite and at least one nanosecond")
+        budget = round(budget_ms * 1_000_000)
+    current, previous = current[-frames:], previous[-frames:]
+    info, costs, late = _aggregate(current, generation, metric, group, budget)
+
+    def identity(key):
+        return {"file": key[0], **({"function": key[1]} if group == "function" else {})}
+
+    def rank(totals, n):
+        keys = sorted(totals, key=lambda k: (-totals[k], k))[:limit]
+        return [{**identity(k), "total": totals[k], "mean": totals[k] / n} for k in keys]
+
+    result = {"schema": "nil.frame-window.v1", "pid": pid, **info, "group": group,
+              "metric": metric, "hotspots": rank(costs, info["frames"]),
+              "groups": len(costs), "truncated": len(costs) > limit}
+    if budget is not None:
+        result.update(budget_ns=budget, missed_hotspots=rank(late, info["missed"]),
+                      missed_groups=len(late))
+    if compare and previous:
+        before, prior, _ = _aggregate(previous, generation - 1, metric, group, budget)
+        if before["metrics"].keys() != info["metrics"].keys():
+            raise ValueError("incompatible measurement modes across revisions")
+        # Subtract in integer space so large counters that differ by one
+        # remain distinguishable even if their displayed means round alike.
+        old_n, new_n = len(previous), len(current)
+        def difference(a, b):
+            return (b * old_n - a * new_n) / (old_n * new_n)
+
+        deltas = {}
+        for key in prior.keys() | costs.keys():
+            a, b = prior.get(key, 0), costs.get(key, 0)
+            delta = difference(a, b)
+            if delta:
+                deltas[key] = {**identity(key), "before": a / old_n, "after": b / new_n,
+                               "delta": delta}
+        keys = sorted(deltas, key=lambda k: (-abs(deltas[k]["delta"]), k))[:limit]
+        result.update(previous=before, changes=[deltas[k] for k in keys], changed_groups=len(deltas),
+                      mean_delta={k: difference(sum(s.totals[k] for s in previous),
+                                                sum(s.totals[k] for s in current))
+                                  for k in info["metrics"]})
+    return result

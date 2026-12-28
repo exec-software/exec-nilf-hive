@@ -16,6 +16,7 @@ object
       item is "debug.py"
       item is "docs/adr"
       item is "editor.py"
+      item is "frames.py"
       item is "graph.py"
       item is "hvb.py"
       item is "journal.py"
@@ -26,6 +27,7 @@ object
       item is "session.py"
       item is "stream.py"
       item is "ui.py"
+      item is "writer.py"
     end array
   end object
 end object

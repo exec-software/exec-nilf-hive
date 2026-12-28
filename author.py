@@ -1,7 +1,7 @@
 """Trace trusted host functions into HVB without reading or parsing host source.
 
-Each decorated body runs once at authoring time with symbolic arguments. A
-subsequent call inside another body emits a NIL call and never replays it.
+A body runs with symbolic arguments at decoration time or, with defer=True,
+at first materialization. Calls inside another body emit NIL calls.
 """
 
 from __future__ import annotations
@@ -163,22 +163,18 @@ def branch(test, yes, no=None): current().branch(test, yes, no)
 
 def unit(*declarations):
     """Join generated functions, module state, imports and binary declarations."""
-    if any(not isinstance(d, (Function, state, bytes, bytearray, memoryview)) for d in declarations):
+    if any(not isinstance(d, (Function, _Deferred, state, bytes, bytearray, memoryview)) for d in declarations):
         raise TypeError("expected a generated function, state or binary declaration")
     return b"".join(map(bytes, declarations))
 
 
-@dataclass(frozen=True)
-class Function:
-    name: str
-    result: str | None
-    data: bytes
-
+class _Callable:
     def __bytes__(self):
         return self.data
 
     def __call__(self, /, *args, **named):
-        return (call if self.result else invoke)(self.name, *args, **named)
+        graph = current()
+        return (graph.call if self.result else graph.invoke)(self.name, *_args(args), **_named(named))
 
     def of(self, *types):
         """Return a callable with these explicit NIL type arguments."""
@@ -186,6 +182,89 @@ class Function:
             return current().apply(self.name, *_args(args), named=_named(named), types=types,
                                    discard=not self.result)
         return typed
+
+
+@dataclass(frozen=True)
+class Function(_Callable):
+    name: str
+    result: str | None
+    data: bytes
+
+
+class TraceError(ValueError):
+    """A deferred builder failed. diagnostic is JSON data, __cause__ the original error."""
+
+    def __init__(self, name, body, error):
+        code = getattr(body, "__code__", None)
+        helper = getattr(body, "__name__", str(name))
+        path = getattr(code, "co_filename", None)
+        line = getattr(code, "co_firstlineno", None)
+        operation = None
+        # Pick the innermost host callsite and its first SDK operation. Read
+        # only traceback metadata, never source text or authoring locals.
+        tb = error.__traceback__
+        while tb is not None:
+            frame = tb.tb_frame
+            label = frame.f_code.co_name
+            if (__package__ and frame.f_globals.get("__package__") == __package__) or (
+                frame.f_globals.get("__name__") in (__name__, Graph.__module__, Expr.__module__)
+            ):
+                if operation is None and (not label.startswith("_") or label.startswith("__")):
+                    operation = label
+            else:
+                helper, path, line = label, frame.f_code.co_filename, tb.tb_lineno
+                operation = None
+            tb = tb.tb_next
+        self.diagnostic = {
+            "graph": str(name), "helper": helper, "operation": operation or "trace",
+            "path": path, "line": line, "exception": type(error).__name__, "message": str(error),
+        }
+        if isinstance(error, NameError):
+            # Python 3.8 and 3.9 have no NameError.name. Their diagnostics
+            # quote the unbound global or free variable in the message.
+            symbol = getattr(error, "name", None) or str(error).partition("'")[2].partition("'")[0]
+            self.diagnostic["operation"] = "lookup"
+            if symbol.isidentifier():
+                self.diagnostic["symbol"] = symbol
+        super().__init__(f"{name} ({path}:{line}, {helper}, {self.diagnostic['operation']}): {error}")
+
+
+class _Deferred(_Callable):
+    """A declaration-local cache. Only inferred return kinds require tracing a callee."""
+
+    def __init__(self, name, body, result, build):
+        self.name = name
+        self._body, self._result, self._build = body, result, build
+        self._function = None
+        self._tracing = False
+
+    def _resolve(self):
+        if self._function is not None:
+            return self._function
+        if self._tracing:
+            raise ValueError(f"recursive trace of {self.name!r}, declare a return type on recursive calls")
+        self._tracing = True
+        try:
+            self._function = self._build()
+            # Release any captured host data once the immutable graph exists.
+            self._build = self._body = None
+            return self._function
+        except TraceError:
+            raise  # Preserve the failing dependency's graph and location.
+        except Exception as exc:
+            raise TraceError(self.name, self._body, exc) from exc
+        finally:
+            self._tracing = False
+
+    @property
+    def result(self):
+        if self._result is Parameter.empty:
+            return self._resolve().result
+        return self._result
+
+    @property
+    def data(self):
+        return self._resolve().data
 
 
 def _type(label):
@@ -200,10 +279,17 @@ def _type(label):
     return kind
 
 
-def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generics=()):
-    """Create one binary function. Defaults are i32 and void for no result."""
+def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generics=(), defer=False):
+    """Create one binary function. Defaults are i32 and void for no result.
+
+    With defer=True the body waits for bytes(), unit(), or a call that
+    requires result inference. Annotate recursive results explicitly.
+    """
+    if type(defer) is not bool:
+        raise TypeError("defer must be a boolean")
     if body is None:
-        return lambda f: fn(f, public=public, name=name, annotations=annotations, proofs=proofs, generics=generics)
+        return lambda f: fn(f, public=public, name=name, annotations=annotations, proofs=proofs,
+                            generics=generics, defer=defer)
     if iscoroutinefunction(body) or isgeneratorfunction(body):
         raise TypeError("expected a synchronous graph builder")
     sig = signature(body)
@@ -217,15 +303,25 @@ def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generic
         else:
             args.append((p.name, kind))
     symbol = name or body.__name__
+    annotation = sig.return_annotation
+    if defer:
+        annotations, proofs, generics = tuple(annotations), tuple(proofs), tuple(generics)
+        result = Parameter.empty if annotation is Parameter.empty else _type(annotation)
+        return _Deferred(symbol, body, None if result == "void" else result,
+                         lambda: _trace(body, symbol, args, annotation, public, annotations, proofs, generics))
+    return _trace(body, symbol, args, annotation, public, annotations, proofs, generics)
+
+
+def _trace(body, symbol, args, annotation, public, annotations, proofs, generics):
     g = Graph(symbol, args, public=public, proofs=proofs, generics=generics)
     token = _current.set(g)
     try:
         value = body(*(ref(x) if x.cell else x for x in g.args))
-        result = _type(sig.return_annotation)
+        result = _type(annotation)
         # ret() writes a graph terminator and returns Python None. Count those
         # returns across nested arms as well as a final Python result.
         has_value = value is not None or g._returns_value
-        if sig.return_annotation is Parameter.empty and not has_value:
+        if annotation is Parameter.empty and not has_value:
             result = "void"
         if g._done and value is not None:
             raise ValueError("result after graph terminator")
