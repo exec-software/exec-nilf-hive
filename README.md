@@ -66,8 +66,66 @@ void. A successful trace is cached. On failure, inspect
 `TraceError.diagnostic` for the graph, helper, operation, path and line,
 fix the binding and try again. The original exception is its cause.
 
-Use `@fn(share_literals=True)` or `Graph(..., share_literals=True)`
-to reuse implicit integer and Boolean operands in a hot function. For
+### Run a scratchpad
+
+Keep an explicit `main` for normal applications. For a quick computation,
+write graph statements directly in a `scratchpad` block. The simplest
+program needs only `with scratchpad() as pad:` and an indented `show(42)`.
+To use module globals or helpers, pass their declarations in source order.
+
+```python
+from pathlib import Path
+from hive import fn, module, scratchpad, show, state
+
+count = state("count", "i32", 20)
+
+@fn
+def add(n):
+    return count.v + n
+
+with scratchpad(module("demo"), count, add) as pad:
+    count.v = count.v + 1
+    show(add(21))
+
+Path("demo.hvb").write_bytes(bytes(pad))
+```
+
+The first two shell commands above compile this file and print 42.
+The block emits an ordinary zero-argument `main` returning `i32`. Falling through
+returns zero. Use `ret(status)` for another exit code. Do not supply a
+second `main`. Local values belong to that graph. Use `state` to share
+a module variable with helpers. Python traces the block once and writing
+the bytes does not execute the guest.
+
+After the block succeeds, `bytes(pad)` returns the same complete source
+on every call. Create another pad to author a new program. If the block
+raises, no partial source is published. You can retry the same pad in a
+fresh `with` block. Each entry restores the enclosing graph on exit.
+Use ordinary `main` node IDs for editing, debugging and profiling.
+
+On a live host, pass the completed pad directly to `LiveBuffer`.
+With the example above, the first run prints 42 and the second prints
+43 because `count` is module state. The frozen source includes the
+initial value 20. A new process starts from that value.
+
+```python
+from hive import LiveBuffer
+
+with LiveBuffer("demo.hvb", {"demo.hvb": pad}, sdk=sdk) as live:
+    live.wait()
+    live.vm.rerun()
+    live.freeze(Path("saved-demo"))
+```
+
+Here `sdk` is a path to the installed NIL SDK. Use a new destination
+for each freeze. Use `live.push("demo.hvb", another_pad)` to replace
+the code in the same VM. An unfinished block cannot enter the buffer.
+
+### Graph operations and control flow
+
+Use `@fn(share_literals=True)`, `scratchpad(share_literals=True)` or
+`Graph(..., share_literals=True)` to reuse implicit integer and Boolean
+operands in a hot function. For
 example, `(x + 7) * 7` can reference a single graph literal twice.
 The first use creates a node. Later uses reuse it only where it remains
 visible. Nothing moves out of a branch or loop. A shared literal has

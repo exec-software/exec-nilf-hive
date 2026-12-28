@@ -12,6 +12,7 @@ import tempfile
 from types import MappingProxyType
 import unicodedata
 
+from .author import scratchpad
 from .editor import Source, _sdk_root
 from .session import LiveError, LiveSession
 
@@ -27,9 +28,9 @@ def _name(path):
 def _contents(value):
     if isinstance(value, str):
         return value.encode("utf-8")
-    if isinstance(value, (bytes, Source)):
+    if isinstance(value, (bytes, Source, scratchpad)):
         return bytes(value)
-    raise TypeError("expected bytes, text or a Hivemind Source")
+    raise TypeError("expected bytes, text, a Hivemind Source or a completed scratchpad")
 
 
 def _check_names(files):

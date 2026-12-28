@@ -3,7 +3,7 @@
 from .author import (all_of, alloc, any_of, array, asm, attempt, borrow, branch, break_if, call,
                      cell, check, choose, current, fn, format_text, free, invoke,
                      live_enabled, reload_point, reload_run, reload_version,
-                     loop, move, nil_import, owned, raise_, ref, ret, rethrow, scope,
+                     loop, move, nil_import, owned, raise_, ref, ret, rethrow, scope, scratchpad,
                      select, show, state, struct, test, TraceError, tuple_, unit)
 from .writer import layout, writer
 from .origins import OriginMap, trace_origins
@@ -22,5 +22,5 @@ __all__ = ["REVISION", "GRAPH_VERSION", "Binary", "Call", "Graph", "LiveBuffer",
            "call", "cell", "check", "choose", "current", "ensures", "fn",
            "format_text", "free", "invoke", "kernel", "link", "live_enabled", "reload_point", "reload_run", "reload_version", "loop", "module",
            "move", "nil_import", "owned", "raise_", "record", "ref", "ret", "rethrow",
-           "scope", "select", "show", "state", "struct", "test", "TraceError", "tuple_", "unit",
+           "scope", "scratchpad", "select", "show", "state", "struct", "test", "TraceError", "tuple_", "unit",
            "FrameWindow", "NodeCosts", "OriginMap", "trace_origins", "layout", "writer"]
