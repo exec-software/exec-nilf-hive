@@ -56,6 +56,7 @@ class _Sources:
         self.stdlib = stdlib.resolve() if stdlib else None
         self.cache = {}
         self.digests = digests
+        self.graph_digests = {}
         self.unresolved = []
 
     def _load(self, file):
@@ -105,6 +106,12 @@ class _Sources:
                                        "id": n["id"], "op": op, **detail}
                     elif n["name"] == "g_region" and owners:
                         nodes[line] = nodes[owners[-1]["offset"] + 1]
+                if self.digests is not None:
+                    # Resolve IDs against the bytes checked by the live build.
+                    # Two distinct paths can share a displayed source name.
+                    digest = self.digests[path]
+                    if self.graph_digests.setdefault(name, digest) != digest:
+                        self.graph_digests[name] = None
             except (KeyError, OSError, ValueError, subprocess.TimeoutExpired):
                 self.unresolved.append(name)
                 nodes.clear()
@@ -295,6 +302,11 @@ class _Frame:
                   "totals": totals, "untimed_instructions": self.end["untimed_instructions"],
                   "truncated": self.end["truncated"],
                   "unresolved_graphs": self.sources.unresolved}
+        if self.sources.graph_digests:
+            report["graph_digests"] = {
+                name: self.sources.graph_digests[name]
+                for name in dict.fromkeys(row["file"] for row in rows)
+                if self.sources.graph_digests.get(name)}
         if any(k in self.end for k in _BOUNDARY_FIELDS):
             report["boundary"] = {k: _counter(self.end.get(k)) for k in _BOUNDARY_FIELDS}
         return _finish_timing(report, self.end)

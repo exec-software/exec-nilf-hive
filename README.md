@@ -463,6 +463,67 @@ The Stillwater experiment in `samples/island.py` uses the renderer's
 existing distance function to change a single edge shared by terrain
 and reflections.
 
+## Find the builder behind a node
+
+Wrap a trusted Python builder in `trace_origins` and serialize its graphs
+inside the block. The emitted HVB stays byte-for-byte identical. This
+example runs from the project directory as a Python file.
+
+```python
+from pathlib import Path
+from hive import OriginMap, Source, fn, trace_origins, unit
+
+root = Path(__file__).resolve().parent
+with trace_origins(root=root) as trace:
+    @fn
+    def brighten(x):
+        return x + 7
+
+    data = unit(brighten)
+
+path = root / "light.hvb"
+path.write_bytes(data)
+src = Source(path)
+points = trace.bind(src)
+points.save(root / "light.origins.json")
+key = src.literal_ids("brighten", 7)[0]
+where = points.locate("brighten", key)
+print(where)
+print(points.find(where["path"], where["line"], callers=True, limit=3))
+```
+
+`locate` returns a project-relative path, one-based line, helper name
+and a `via` list of enclosing calls. Parameters, implicit returns and
+untraced nodes may return `None`. Use `depth=1` through `8` to control
+how many locations to retain. The default is four. Reverse lookup accepts
+`function`, `helper`, `skip` and `limit`. It matches the innermost frame
+unless `callers=True`. To cover only selected graphs in a mixed file,
+use `trace.bind(src, functions=["brighten"])`. A deferred function must
+first materialize inside the trace. Start a fresh trace for each build.
+
+```sh
+python3 -m hive light.hvb brighten 2 --origins light.origins.json
+python3 -m hive light.hvb brighten 3 --slice up --origins light.origins.json
+```
+
+Use the same flag with `--offset`, `--line` or `--eager-calls`. The CLI
+and `OriginMap.load(path, src)` check the exact graph bytes without
+opening any Python paths in the map. The map contains names and relative
+paths. Keep it private if those are sensitive. Saving requires a new file.
+A digest cannot tell whether a trusted builder has moved lines without
+changing the graph. Refresh maps whenever the builder changes.
+
+Pass `origins={"light.hvb": points}` to a profiled `LiveBuffer`,
+`LiveSession` or a `FrameWindow` reading full saved frame reports.
+Use the filenames as displayed in the profile. Supply a tuple of maps
+for different graph digests under one name. In a running VM, query
+`vm.profile(group="origin", sort="instructions")` to rank individual
+lines. Use `group="helper"` to compare work across edits that move
+lines. This combines same-named helpers within a generator path and
+graph function. Each cost is charged once. Unmapped work is included in
+`unattributed`. A missing or stale digest on a requested graph prevents
+these two views while ordinary function and target queries remain usable.
+
 ## Profile graph nodes
 
 `nilprofile` runs one trusted program in a separate NIL VM and writes a

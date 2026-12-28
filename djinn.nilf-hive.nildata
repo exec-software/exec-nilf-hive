@@ -21,6 +21,7 @@ object
       item is "hvb.py"
       item is "journal.py"
       item is "live.py"
+      item is "origins.py"
       item is "profile.py"
       item is "recover.py"
       item is "samples"
