@@ -1,6 +1,6 @@
-# ADR 0001 — Find graph literals by exact encoded value
+# Find graph literals by exact encoded value
 
-Accepted December 28, 2026.
+**Status** Accepted December 28, 2026, as part of NIL-0211.
 
 ## Problem
 

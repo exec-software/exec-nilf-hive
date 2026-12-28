@@ -1,6 +1,6 @@
-# ADR 0002 — Rank profile work by graph function
+# Rank profile work by graph function
 
-Accepted December 28, 2026.
+**Status** Accepted December 28, 2026, as part of NIL-0211.
 
 ## Problem
 
