@@ -23,6 +23,8 @@ def main():
     position.add_argument("--line", type=int, help="one-based NIL runtime or debugger location")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--diff", type=Path, metavar="OTHER", help="compare two graphs by function and node ID")
+    actions.add_argument("--eager-calls", action="store_true",
+                         help="find call results used only by one eager select arm")
     actions.add_argument("--find-int", type=int, metavar="INTEGER",
                          help="list matching integer node IDs in one function (default limit 32)")
     actions.add_argument("--int", type=int)
@@ -49,6 +51,8 @@ def main():
         parser.error("an edit needs a function and node ID")
     if args.find_int is not None and (args.function is None or args.id is not None):
         parser.error("--find-int requires a function without a node ID")
+    if args.eager_calls and (locating or args.id is not None):
+        parser.error("--eager-calls takes a module or function without a location")
     if args.slice and args.id is None and not locating:
         parser.error("a slice needs a function and node ID")
     if args.diff is not None and (locating or args.function is not None):
@@ -71,6 +75,9 @@ def main():
             args.function, args.id = location["function"], location["node"]
         if args.diff is not None:
             result = source.diff(Source(args.diff), limit=32 if args.limit is None else args.limit)
+        elif args.eager_calls:
+            result = source.eager_calls(args.function, limit=32 if args.limit is None else args.limit,
+                                        skip=args.skip or 0)
         elif args.find_int is not None:
             skip = args.skip or 0
             limit = 32 if args.limit is None else args.limit

@@ -95,8 +95,27 @@ Operations on host literals alone fold in Python. Use `current()(6) * 7`
 to keep both literals independently editable. Runtime branch and loop
 bodies are callbacks to `branch(test, yes, no)` and `loop(body)`.
 A symbolic value cannot be a Python condition. `select` takes two already
-computed values. Use `choose(test, yes_fn, no_fn)` for lazy evaluation.
-Both callbacks are traced, then NIL evaluates only the selected arm.
+computed values. Use `test.choose(yes_fn, no_fn)` or the equivalent
+`choose(test, yes_fn, no_fn)` for lazy evaluation. Both callbacks are
+traced, then NIL evaluates only the selected arm. Build the expensive
+work inside the callbacks.
+
+```python
+from hive import fn, unit
+
+@fn
+def shade(x):
+    return x * x
+
+@fn
+def pixel(x):
+    return (x > 0).choose(lambda: shade(x), lambda: 0)
+
+program = unit(shade, pixel)
+```
+
+Writing `(x > 0).select(shade(x), 0)` calls `shade` even when the
+condition is false. This can matter for writes and faults as well as cost.
 
 Use `all_of` and `any_of` for short-circuit conditions. Pass the first
 condition as a value and each later condition as a zero-argument builder.
@@ -404,6 +423,25 @@ a zero-based compiler offset. `Source.locate(offset)` returns the innermost
 graph instruction, or None for non-graph bytes. The location must refer
 to the same source revision.
 
+### Find calls evaluated before a choice
+
+```sh
+python3 -m hive landscape.hvb motion --eager-calls --limit 4
+```
+
+`Source.eager_calls("motion", limit=4)` returns the same
+`nil.eager-calls.v1` JSON data. Omit the function to scan the module.
+Rows identify the call and target, select, predicate, arm and immediate
+arm input by function-local IDs. The default page holds 32 matches in
+wire order. Use `skip` to page or `limit=0` to count.
+
+The query follows data through scalar arithmetic, unary operations
+and casts within a region. It excludes values also needed by another
+consumer, both arms or the predicate. It never runs the guest. Review
+effects, possible faults and dependencies before making a call lazy.
+An eager result can be intentional. Measure actual calls with
+`vm.profile(group="target")`.
+
 ### Insert code without replacing a function
 
 ```python
@@ -670,6 +708,14 @@ put unlabelled work into `unattributed`. Use `group="file"` to include
 Ny and Matrix sources by path. The default limit is 10 groups, up to 128.
 Missed hotspots rank work during runs strictly over budget. They show
 where work happened, without assigning cause.
+
+Use `vm.profile(frames=120, group="target")` to rank measured calls by
+file, caller function and target spelling. For a call that moves to a
+different node in the next generation, `changes` still reports the
+before and after means. The only sort for this group is `calls`.
+Unlabelled dispatches remain in `unattributed`. A target name can refer
+to multiple runtime implementations. Use function profiles to measure
+work inside the callee.
 
 The optional `boundary` fields measure elapsed VM wall time in nanoseconds,
 logical heap bytes and blocks at completion, and collections during the
@@ -1177,6 +1223,14 @@ does not mark the enclosing branches or later nodes as edited.
 * Reports show text byte counts and omit literal text and raw assembly.
   `payload_changed` flags a difference when both displayed summaries look
   identical. Names, numeric values and graph connections remain visible.
+
+When only a few graph bodies may change, use
+`before.same_except(after, "motion", "stroke")`. It compares the two
+snapshots byte for byte outside the named bodies, including module
+declarations, parameter names, signatures, graph versions and ordering.
+Each name must identify one nonempty graph on both sides. This check
+also succeeds for identical inputs. It makes no claim about behavioral
+equivalence or files outside these two snapshots.
 
 ### Inspect and tune state
 

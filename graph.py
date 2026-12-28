@@ -113,7 +113,15 @@ class Value:
     def __getitem__(self, i): return self.graph.load(self, i)
     def __setitem__(self, i, v): self.graph.write(self, i, v)
     def cast(self, kind): return self.graph._emit("g_cast", self.graph._use(self), field(kind))
-    def select(self, yes, no): return self.graph.select(self, yes, no)
+
+    def select(self, yes, no):
+        """Select between two already evaluated values."""
+        return self.graph.select(self, yes, no)
+
+    def choose(self, yes_fn, no_fn):
+        """Trace both zero-argument builders. NIL runs only the selected arm."""
+        return self.graph.choose(self, yes_fn, no_fn)
+
     def field(self, name): return self.graph.field(self, str(name))
     def set_field(self, name, value): self.graph.set_field(self, name, value)
     def unpack(self, count): return tuple(self.field(i) for i in range(count))
@@ -206,6 +214,10 @@ class Graph:
         return self._emit("g_unary", bytes([op]), self._use(value))
 
     def select(self, test, yes, no):
+        if callable(yes) or callable(no):
+            arm = "yes" if callable(yes) else "no"
+            raise TypeError(f"select requires eager values, got a callable for {arm}. "
+                            "Use choose(test, yes_fn, no_fn) for lazy arms")
         return self._emit("g_select", self._use(test), self._use(yes), self._use(no))
 
     def _call(self, op, name, args, receiver=None):
@@ -398,7 +410,9 @@ class Graph:
     def choose(self, predicate, yes_fn, no_fn):
         """Trace two value-producing arms. Only the selected arm runs in NIL."""
         if not callable(yes_fn) or not callable(no_fn):
-            raise TypeError("choose requires two callable arms")
+            arm = "no_fn" if callable(yes_fn) else "yes_fn"
+            raise TypeError("choose requires two callable arms. Supply a zero-argument function "
+                            f"for {arm} or use select(test, yes, no) for eager values")
         cond = self._use(predicate)
         yes, _ = self._region(yes_fn, needs_yield=True)
         no, _ = self._region(no_fn, needs_yield=True)

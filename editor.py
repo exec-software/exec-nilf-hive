@@ -248,6 +248,49 @@ class Source:
         return tuple(n["id"] for n in self.nodes(function)
                      if key in n["inputs"] or n.get("effect") == key)
 
+    def eager_calls(self, function=None, *, limit=32, skip=0):
+        """Find calls whose results feed just one arm of an eager select.
+
+        Follow data through same-region scalar expressions. A call may have
+        effects or raise, so these are review locations, never automatic edits.
+        """
+        if type(limit) is not int or limit < 0 or type(skip) is not int or skip < 0:
+            raise ValueError("eager call limit and skip must be nonnegative integers")
+        rows, total = [], 0
+        for name in (self._functions if function is None else (function,)):
+            graph = self._graph(name)
+            # Reverse wire order visits every use before its definition,
+            # even with sparse or regenerated IDs. None means at least one
+            # use escapes the arm. Repeated uses in one arm agree.
+            owners = {}
+            for n in reversed(graph.values()):
+                op = n["name"]
+                downstream = (owners.get(n["id"])
+                              if op in ("g_binary", "g_unary", "g_cast") else None)
+                for slot, source in enumerate(n["inputs"]):
+                    if source not in graph:
+                        continue  # Parameter or an absent optional operand.
+                    owner = downstream
+                    if op == "g_select" and slot in (1, 2):
+                        owner = (n["id"], slot)
+                    if (graph[source]["depth"] != n["depth"] or
+                            owners.get(source, owner) != owner):
+                        owner = None
+                    owners[source] = owner
+            for key, n in graph.items():
+                owner = owners.get(key)
+                if owner is None or n["name"] not in ("g_call", "g_method", "g_apply"):
+                    continue
+                if total >= skip and len(rows) < limit:
+                    select, slot = owner
+                    inputs = graph[select]["inputs"]
+                    rows.append({"function": name, "select": select, "predicate": inputs[0],
+                                 "arm": "yes" if slot == 1 else "no", "input": inputs[slot],
+                                 "call": key, "op": n["name"][2:], **self._details(n)})
+                total += 1
+        return {"schema": "nil.eager-calls.v1", "total": total,
+                "truncated": skip + len(rows) < total, "calls": rows}
+
     def functions(self):
         """Function names and counts. Multiple definitions are never guessed."""
         return [(name, len(records)) for name, groups in self._functions.items()
@@ -349,6 +392,42 @@ class Source:
 
         nodes = {(n["function"], n["id"]): (n, own(n)) for n in self._nodes if "id" in n}
         return nodes, order, outside
+
+    def same_except(self, other, *functions):
+        """Compare exact bytes except for instructions in named graph bodies.
+
+        Keep declarations, signatures, graph versions and every other byte
+        in the comparison. Both snapshots must have each named graph once.
+        """
+        if not isinstance(other, Source):
+            raise TypeError("compare with another Hivemind Source")
+
+        def parts(source):
+            # A function's first instruction follows the graph header.
+            # Match that instruction to its enclosing assembler span, so
+            # the range cannot extend into the next declaration.
+            starts = {}
+            for name in functions:
+                records = source._graph(name)
+                if not records:
+                    raise ValueError(f"expected a nonempty graph for {name!r}")
+                starts[next(iter(records.values()))["offset"]] = name
+            data = memoryview(source._data)
+            cursor, chunks = 0, []
+            for i, span in enumerate(source._nodes):
+                if span["name"] != "graph" or i + 1 >= len(source._nodes):
+                    continue
+                start = source._nodes[i + 1]["offset"]
+                if start not in starts or start >= span["end"]:
+                    continue
+                chunks.append((starts.pop(start), data[cursor:start]))
+                cursor = span["end"]
+            if starts:
+                raise ValueError("could not identify complete graph bodies")
+            chunks.append((None, data[cursor:]))
+            return chunks
+
+        return parts(self) == parts(other)
 
     def _diff_node(self, entry):
         if entry is None:

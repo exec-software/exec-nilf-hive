@@ -17,8 +17,13 @@ class _Sample:
     run: int
     totals: dict
     groups: dict
+    targets: dict
     names: int
     error: str = ""
+
+    @property
+    def entries(self):
+        return len(self.groups) + len(self.targets)
 
 
 def _collapse(report):
@@ -30,7 +35,7 @@ def _collapse(report):
         raise ValueError("too many live frame sites")
     totals = summary(report)["totals"]
     _index(report, "instructions")
-    groups = {}
+    groups, targets = {}, {}
     names = 0
     for row in report["sites"]:
         if (row["errors"] != row["raises"] + row["rethrows"] or
@@ -48,15 +53,26 @@ def _collapse(report):
         if key not in groups:
             groups[key] = dict.fromkeys(totals, 0)
             names += len(file.encode()) + len((name or "").encode())
-            if names > _MAX_NAMES or len(groups) > _MAX_GROUPS:
-                raise ValueError("frame groups exceed the history limit")
         costs = groups[key]
         for metric in costs:
             costs[metric] += row[metric]
+        # Retain just the measured dispatch count for each graph target.
+        # Source rows, node IDs and untaken calls stay out of this index.
+        if name is not None and file != "<vm>" and "calls" in totals and row["calls"]:
+            target = row.get("target")
+            if target is not None and not isinstance(target, str):
+                raise ValueError("invalid graph call target")
+            if target:
+                key = file, name, target
+                if key not in targets:
+                    names += sum(len(part.encode()) for part in key)
+                targets[key] = targets.get(key, 0) + row["calls"]
+        if names > _MAX_NAMES or len(groups) + len(targets) > _MAX_GROUPS:
+            raise ValueError("frame groups exceed the history limit")
     if "boundary" in report:
         totals.update({k: _counter(report["boundary"].get(k)) for k in _BOUNDARY_FIELDS})
     totals["untimed_instructions"] = report["untimed_instructions"]
-    return _Sample(report["run"], totals, groups, names)
+    return _Sample(report["run"], totals, groups, targets, names)
 
 
 class _Frames:
@@ -68,12 +84,12 @@ class _Frames:
 
     def add(self, sample):
         self.samples.append(sample)
-        self.groups += len(sample.groups)
+        self.groups += sample.entries
         self.names += sample.names
         while (len(self.samples) > _MAX_FRAMES or self.groups > _MAX_GROUPS
                or self.names > _MAX_NAMES):
             old = self.samples.popleft()
-            self.groups -= len(old.groups)
+            self.groups -= old.entries
             self.names -= old.names
 
 
@@ -93,6 +109,7 @@ class FrameWindow:
 
     Feed saved, full frame profiles in VM order with record(). Or query a
     profiled LiveSession directly with vm.profile(frames=120, budget_ms=16.67).
+    Query group="target" for measured calls by file, caller and target.
     Queries are passive and never rerun user code.
     """
 
@@ -124,7 +141,7 @@ class FrameWindow:
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             # Keep the original report readable for diagnosis, even if this
             # interval cannot participate in a complete multi-frame result.
-            sample = _Sample(run, {}, {}, 0, str(exc) or "invalid frame")
+            sample = _Sample(run, {}, {}, {}, 0, str(exc) or "invalid frame")
         self._current.add(sample)
         return _Completed(report, self)
 
@@ -142,6 +159,17 @@ def _stats(values):
             **{f"p{p}": ordered[(p * n - 1) // 100] for p in (50, 95, 99)}}
 
 
+def _costs(sample, group, metric):
+    if group == "target":
+        yield from sample.targets.items()
+        return
+    for (file, name), row in sample.groups.items():
+        if file == "<vm>" or (group == "function" and name is None):
+            continue
+        key = (file, name) if group == "function" else (file,)
+        yield key, row[metric]
+
+
 def _aggregate(samples, generation, metric, group, budget):
     if not samples:
         raise ValueError("no completed frames")
@@ -151,6 +179,8 @@ def _aggregate(samples, generation, metric, group, budget):
     for sample in samples:
         if sample.error:
             raise ValueError(f"cannot summarize run {sample.run}: {sample.error}")
+        if metric == "calls" and ("calls" not in sample.totals or "calls" not in fields):
+            raise ValueError("record a new profile with measured call counts")
         if sample.totals.keys() != fields:
             raise ValueError("incompatible measurement modes in frame history")
         if metric not in sample.totals:
@@ -159,19 +189,17 @@ def _aggregate(samples, generation, metric, group, budget):
             raise ValueError("frame budgets require VM boundary measurements")
         missed = budget is not None and sample.totals["elapsed_ns"] > budget
         misses += missed
-        for (file, name), row in sample.groups.items():
-            value = row[metric]
+        unassigned = sample.totals[metric]
+        for key, value in _costs(sample, group, metric):
             if not value:
                 continue
-            if (group == "function" and name is None) or file == "<vm>":
-                other += value
-                if missed:
-                    late_other += value
-                continue
-            key = (file, name) if group == "function" else (file, None)
+            unassigned -= value
             costs[key] = costs.get(key, 0) + value
             if missed:
                 late[key] = late.get(key, 0) + value
+        other += unassigned
+        if missed:
+            late_other += unassigned
     info = {"generation": generation, "frames": len(samples), "first_run": samples[0].run,
             "last_run": samples[-1].run, "unattributed": other,
             "metrics": {k: _stats([s.totals[k] for s in samples]) for k in fields}}
@@ -190,11 +218,15 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         raise ValueError("frames must be an integer from 1 to 120")
     if type(limit) is not int or not 1 <= limit <= 128:
         raise ValueError("limit must be an integer from 1 to 128")
-    if group not in ("function", "file") or type(compare) is not bool:
-        raise ValueError("use group='function' or 'file' and a boolean compare")
+    if group not in ("function", "file", "target") or type(compare) is not bool:
+        raise ValueError("use group='function', 'file' or 'target' and a boolean compare")
     if not current:
         raise ValueError("no completed frames")
-    if sort is None:
+    if group == "target":
+        if sort is not None and sort != "calls":
+            raise ValueError("group='target' requires sort='calls'")
+        sort = "calls"
+    elif sort is None:
         sort = "time" if "ns" in current[-1].totals else "instructions"
     if not isinstance(sort, str) or sort not in SORTS or sort in ("peak", "live"):
         raise ValueError("rank by an additive frame metric")
@@ -208,7 +240,7 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
     info, costs, late = _aggregate(current, generation, metric, group, budget)
 
     def identity(key):
-        return {"file": key[0], **({"function": key[1]} if group == "function" else {})}
+        return dict(zip(("file", "function", "target"), key))
 
     def rank(totals, n):
         keys = sorted(totals, key=lambda k: (-totals[k], k))[:limit]
