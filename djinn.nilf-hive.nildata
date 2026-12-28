@@ -14,6 +14,7 @@ object
       item is "author.py"
       item is "contributors.md"
       item is "debug.py"
+      item is "docs/adr"
       item is "editor.py"
       item is "graph.py"
       item is "hvb.py"

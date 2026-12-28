@@ -23,6 +23,8 @@ def main():
     position.add_argument("--line", type=int, help="one-based NIL runtime or debugger location")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--diff", type=Path, metavar="OTHER", help="compare two graphs by function and node ID")
+    actions.add_argument("--find-int", type=int, metavar="INTEGER",
+                         help="list matching integer node IDs in one function (default limit 32)")
     actions.add_argument("--int", type=int)
     actions.add_argument("--raw", type=Path, help="read literal bytes directly from a file")
     actions.add_argument("--call", help="redirect an existing call, retaining arguments")
@@ -33,8 +35,8 @@ def main():
                          help="trace dependencies (up) or consumers (down)")
     parser.add_argument("--effects", action="store_true", help="include effect edges in the slice")
     parser.add_argument("--limit", type=int,
-                        help="cap listed functions or nodes, change records, or slice nodes and edges")
-    parser.add_argument("--skip", type=int, help="skip this many rows in a module or function listing")
+                        help="cap listed functions, nodes, matching IDs, changes or slice nodes and edges")
+    parser.add_argument("--skip", type=int, help="skip this many rows in a listing or literal query")
     publish = parser.add_mutually_exclusive_group()
     publish.add_argument("-o", type=Path, help="write a new sibling .hvb file")
     publish.add_argument("--apply", action="store_true", help="publish the checked edit in place")
@@ -45,6 +47,8 @@ def main():
         parser.error("a byte location takes the place of a function and ID for queries")
     if editing and args.id is None:
         parser.error("an edit needs a function and node ID")
+    if args.find_int is not None and (args.function is None or args.id is not None):
+        parser.error("--find-int requires a function without a node ID")
     if args.slice and args.id is None and not locating:
         parser.error("a slice needs a function and node ID")
     if args.diff is not None and (locating or args.function is not None):
@@ -67,6 +71,14 @@ def main():
             args.function, args.id = location["function"], location["node"]
         if args.diff is not None:
             result = source.diff(Source(args.diff), limit=32 if args.limit is None else args.limit)
+        elif args.find_int is not None:
+            skip = args.skip or 0
+            limit = 32 if args.limit is None else args.limit
+            if skip < 0 or limit < 0:
+                raise ValueError("--skip and --limit must be nonnegative")
+            ids = source.literal_ids(args.function, args.find_int)
+            result = {"function": args.function, "ids": ids[skip:skip + limit],
+                      "total": len(ids), "truncated": skip + limit < len(ids)}
         elif args.function is None and args.limit is None and args.skip is None:
             result = {"functions": source.functions()}
         elif listing:

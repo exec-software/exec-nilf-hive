@@ -203,6 +203,20 @@ class Source:
         return tuple({k: tuple(v) if isinstance(v, list) else v for k, v in record.items()}
                      for record in self._graph(function).values())
 
+    def literal_ids(self, function, value):
+        """Return every exact scalar match in wire order, including nested regions."""
+        op, payload = literal(value)
+        matches = []
+        for key, span in self._graph(function).items():
+            if span["name"] != op:
+                continue
+            # Skip the opcode and variable-width ID. Compare canonical payloads
+            # directly to preserve signed zero and arbitrary text bytes.
+            _, start = _uint(self._data, span["offset"] + 1)
+            if span["end"] - start == len(payload) and self._data.startswith(payload, start):
+                matches.append(key)
+        return tuple(matches)
+
     def listing(self, function=None, *, limit=None, skip=0):
         """Page through definitions or one function's slice-style rows.
 
@@ -514,6 +528,13 @@ class Source:
             span = graph[key]
             edits.append((span["offset"], span["end"], _replacement(span, value)))
         return self._apply(edits)
+
+    def edit_literal(self, function, old, new):
+        """Return a checked edit only when exactly one literal matches old."""
+        matches = self.literal_ids(function, old)
+        if len(matches) != 1:
+            raise ValueError(f"expected one matching literal in {function!r}, found {len(matches)}")
+        return self.edit(function, {matches[0]: new})
 
     def _slot(self, function, key, slot):
         graph = self._graph(function)

@@ -39,8 +39,8 @@ jobs:
           set -euo pipefail
           version="$(cat version)"
           [[ "$version" =~ ^v[1-9][0-9]*(-rc\.[1-9][0-9]*)?$ ]]
-          grep -Fx '  name is "nilf-schema"' djinn.nilf-schema.nildata
-          grep -Fx "  version is \"$version\"" djinn.nilf-schema.nildata
+          grep -Fx '  name is "nilf-hive"' djinn.nilf-hive.nildata
+          grep -Fx "  version is \"$version\"" djinn.nilf-hive.nildata
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$version"; fi
           scanner="$RUNNER_TEMP/source-scanner"
           printf '[extend]\nuseDefault = true\n' > "$scanner/scan.toml"
