@@ -279,17 +279,22 @@ def _type(label):
     return kind
 
 
-def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generics=(), defer=False):
+def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generics=(), defer=False,
+       share_literals=False):
     """Create one binary function. Defaults are i32 and void for no result.
 
     With defer=True the body waits for bytes(), unit(), or a call that
     requires result inference. Annotate recursive results explicitly.
+    With share_literals=True, reuse visible implicit integer and boolean
+    operands. Use current()(value) for an independently editable literal.
     """
     if type(defer) is not bool:
         raise TypeError("defer must be a boolean")
+    if type(share_literals) is not bool:
+        raise TypeError("share_literals must be a boolean")
     if body is None:
         return lambda f: fn(f, public=public, name=name, annotations=annotations, proofs=proofs,
-                            generics=generics, defer=defer)
+                            generics=generics, defer=defer, share_literals=share_literals)
     if iscoroutinefunction(body) or isgeneratorfunction(body):
         raise TypeError("expected a synchronous graph builder")
     sig = signature(body)
@@ -308,12 +313,13 @@ def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generic
         annotations, proofs, generics = tuple(annotations), tuple(proofs), tuple(generics)
         result = Parameter.empty if annotation is Parameter.empty else _type(annotation)
         return _Deferred(symbol, body, None if result == "void" else result,
-                         lambda: _trace(body, symbol, args, annotation, public, annotations, proofs, generics))
-    return _trace(body, symbol, args, annotation, public, annotations, proofs, generics)
+                         lambda: _trace(body, symbol, args, annotation, public, annotations, proofs,
+                                        generics, share_literals))
+    return _trace(body, symbol, args, annotation, public, annotations, proofs, generics, share_literals)
 
 
-def _trace(body, symbol, args, annotation, public, annotations, proofs, generics):
-    g = Graph(symbol, args, public=public, proofs=proofs, generics=generics)
+def _trace(body, symbol, args, annotation, public, annotations, proofs, generics, share_literals):
+    g = Graph(symbol, args, public=public, proofs=proofs, generics=generics, share_literals=share_literals)
     token = _current.set(g)
     try:
         value = body(*(ref(x) if x.cell else x for x in g.args))

@@ -135,7 +135,11 @@ class Value:
 class Graph:
     """One function. Arguments are names (default i32) or (name, type[, 'ref'])."""
 
-    def __init__(self, name="main", args=(), result="i32", *, public=False, proofs=(), generics=()):
+    def __init__(self, name="main", args=(), result="i32", *, public=False, proofs=(), generics=(),
+                 share_literals=False):
+        if type(share_literals) is not bool:
+            raise TypeError("share_literals must be a boolean")
+        self._literals = {} if share_literals else None
         trace = _ACTIVE.get() if __package__ else None
         self._locations = (trace._marker, {}) if trace and trace._marker is not None else None
         self._header = (b"\xf4" if public else b"") + field(name)
@@ -198,6 +202,16 @@ class Graph:
         if not isinstance(item, Value):
             if cell:
                 raise TypeError("expected a cell")
+            if self._literals is not None and type(item) in (bool, int) and not self._done:
+                # Never hoist work. An enclosing definition is visible here,
+                # but a definition in a sibling or closed region is not.
+                # IDs never repeat, so a single last definition per key suffices.
+                key = literal(item)
+                index = self._literals.get(key)
+                if index not in self._active:
+                    index = self._emit(*key).id
+                    self._literals[key] = index
+                return uint(index)
             item = self(item)
         if item.graph is not self or item.id not in self._active:
             raise ValueError("value is outside the current function or region")
@@ -206,6 +220,7 @@ class Graph:
         return uint(item.id)
 
     def __call__(self, scalar):
+        """Create a fresh literal ID, even when implicit operands are shared."""
         return self._emit(*literal(scalar))
 
     def binary(self, op, left, right):
