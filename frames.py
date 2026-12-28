@@ -62,10 +62,9 @@ def _origin_maps(origins):
     return index
 
 
-def _origin_groups(report, maps, fields, group_limit, name_limit):
+def _origin_sites(report, maps, selected):
+    """Resolve one snapshot per measured file before joining its node IDs."""
     digests = report.get("graph_digests")
-    selected, groups = {}, {}
-    names = 0
     for row in report["sites"]:
         file = row["file"]
         if file not in maps:
@@ -82,7 +81,12 @@ def _origin_groups(report, maps, fields, group_limit, name_limit):
         point = selected[file].locate(row["function"], row["id"])
         if point is None:
             continue
-        key = file, row["function"], point["path"], point["helper"], point["line"]
+        yield (file, row["function"], point["path"], point["helper"], point["line"]), row
+
+
+def _origin_groups(report, maps, fields, group_limit, name_limit):
+    groups, names = {}, 0
+    for key, row in _origin_sites(report, maps, {}):
         if key not in groups:
             names += sum(len(part.encode()) for part in key[:-1])
             if names > name_limit or len(groups) >= group_limit:
@@ -183,6 +187,125 @@ class _Completed(dict):
         return _report(*self._snapshot, **options)
 
 
+def _frame_identity(report):
+    from .profile import FRAME_SCHEMA
+
+    if not isinstance(report, dict) or report.get("schema") != FRAME_SCHEMA:
+        raise ValueError("expected a live frame profile")
+    identity = report.get("pid"), report.get("generation"), report.get("run")
+    if any(type(n) is not int or n < 1 for n in identity):
+        raise ValueError("invalid live frame identity")
+    return identity
+
+
+def _frame_metric(sort):
+    from .profile import SORTS
+
+    if not isinstance(sort, str) or sort not in SORTS or sort in ("peak", "live"):
+        raise ValueError("rank by an additive frame metric")
+    return SORTS[sort]
+
+
+class NodeCosts:
+    """Accumulate one additive cost per measured node in a single generation.
+
+    Call record(vm.profile) once for each consecutive run of interest, then
+    pass at() a hotspot from group="origin" for the same runs and metric.
+    Start a new collector after reload. No raw frame is retained.
+    """
+
+    def __init__(self, *, origins, sort=None):
+        self._maps = _origin_maps(origins)
+        if not self._maps:
+            raise ValueError("node costs require origins")
+        self._metric = _frame_metric(sort) if sort is not None else None
+        self._identity = self._fields = None
+        self._nodes, self._digests = {}, {}
+        self._frames = self._names = 0
+
+    def record(self, report):
+        """Add a complete receipt. A refused frame leaves the collector intact."""
+        pid, generation, run = _frame_identity(report)
+        if self._frames >= _MAX_FRAMES:
+            raise ValueError("node costs accept at most 120 frames")
+        if self._identity is not None and (pid, generation, run - 1) != self._identity:
+            raise ValueError("expected consecutive runs in one VM generation")
+        if report.get("status") != "completed":
+            raise ValueError("incomplete frame")
+        try:
+            # Reconcile all counters and reject truncated or unresolved captures,
+            # even when only one operation will appear in the final ranking.
+            totals = _collapse(report, {}).totals
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("invalid live frame profile") from exc
+        fields = frozenset(totals)
+        if self._fields is not None and self._fields != fields:
+            raise ValueError("incompatible measurement modes in node costs")
+        metric = self._metric or ("ns" if "ns" in totals else "instructions")
+        if metric not in totals:
+            raise ValueError(f"frames do not measure {metric}")
+
+        selected, updates = {}, {}
+        count, names = len(self._nodes), self._names
+        for origin, site in _origin_sites(report, self._maps, selected):
+            value = site[metric]
+            if not value:
+                continue
+            op = site.get("op")
+            if not isinstance(op, str) or not op:
+                raise ValueError("missing graph operation")
+            operator = site.get("operator") if op in ("binary", "unary") else None
+            if operator is not None and not (
+                    isinstance(operator, str) and operator or type(operator) is int and 0 <= operator <= 255):
+                raise ValueError("invalid graph operator")
+            key = origin, site["id"]
+            previous = self._nodes.get(key)
+            if previous is None:
+                count += 1
+                names += sum(len(part.encode()) for part in (*origin[:-1], op))
+                if isinstance(operator, str):
+                    names += len(operator.encode())
+                if count > _MAX_SITES or names > _MAX_NAMES:
+                    raise ValueError("node costs exceed the history limit")
+            elif previous[:2] != (op, operator):
+                raise ValueError("graph operation changed within a generation")
+            updates[key] = op, operator, value + (previous[2] if previous else 0)
+
+        digests = {name: bound.digest for name, bound in selected.items()}
+        if any(self._digests.get(name, digest) != digest for name, digest in digests.items()):
+            raise ValueError("graph digest changed within a generation")
+        self._nodes.update(updates)
+        self._digests.update(digests)
+        self._identity = pid, generation, run
+        self._fields, self._metric, self._names = fields, metric, names
+        self._frames += 1
+
+    def at(self, row, *, limit=3):
+        """Rank positive node costs at a measured generator line, including the omitted cost."""
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise ValueError("limit must be an integer from 1 to 128")
+        if not self._frames:
+            raise ValueError("no completed frames")
+        if not isinstance(row, Mapping) or type(row.get("line")) is not int:
+            raise ValueError("expected a generator line hotspot")
+        origin = tuple(row.get(k) for k in ("file", "function", "path", "helper", "line"))
+        matches = [(cost, key, op, operator)
+                   for (location, key), (op, operator, cost) in self._nodes.items() if location == origin]
+        total = sum(item[0] for item in matches)
+        if (not matches or type(row.get("total")) is not int or row["total"] != total
+                or type(row.get("mean")) not in (int, float) or row["mean"] != total / self._frames):
+            raise ValueError("hotspot does not match the measured node costs")
+        matches.sort(key=lambda item: (-item[0], item[1]))
+        nodes = []
+        for cost, key, op, operator in matches[:limit]:
+            node = dict(id=key, op=op, total=cost, mean=cost / self._frames)
+            if operator is not None:
+                node["operator"] = operator
+            nodes.append(node)
+        return dict(nodes=nodes, total=total, remainder=total - sum(n["total"] for n in nodes),
+                    truncated=len(matches) > limit)
+
+
 class FrameWindow:
     """Retain compact summaries of up to 120 runs per generation, including the prior one.
 
@@ -200,13 +323,7 @@ class FrameWindow:
         self._current, self._previous = _Frames(), _Frames()
 
     def record(self, report):
-        from .profile import FRAME_SCHEMA
-
-        if not isinstance(report, dict) or report.get("schema") != FRAME_SCHEMA:
-            raise ValueError("expected a live frame profile")
-        pid, generation, run = (report.get(k) for k in ("pid", "generation", "run"))
-        if any(type(n) is not int or n < 1 for n in (pid, generation, run)):
-            raise ValueError("invalid live frame identity")
+        pid, generation, run = _frame_identity(report)
         if self._pid is not None:
             if pid != self._pid or generation < self._generation:
                 raise ValueError("unrelated or stale live frame")
@@ -302,8 +419,6 @@ def _aggregate(samples, generation, metric, group, budget):
 
 def _report(pid, generation, current, previous, *, frames=120, group="function",
             budget_ms=None, sort=None, limit=10, compare=True):
-    from .profile import SORTS
-
     if type(frames) is not int or not 1 <= frames <= _MAX_FRAMES:
         raise ValueError("frames must be an integer from 1 to 120")
     if type(limit) is not int or not 1 <= limit <= 128:
@@ -318,9 +433,7 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         sort = "calls"
     elif sort is None:
         sort = "time" if "ns" in current[-1].totals else "instructions"
-    if not isinstance(sort, str) or sort not in SORTS or sort in ("peak", "live"):
-        raise ValueError("rank by an additive frame metric")
-    metric = SORTS[sort]
+    metric = _frame_metric(sort)
     budget = None
     if budget_ms is not None:
         if type(budget_ms) not in (float, int) or not 0.000001 <= budget_ms <= 1e12:

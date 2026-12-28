@@ -7,7 +7,7 @@ from .author import (all_of, alloc, any_of, array, asm, attempt, borrow, branch,
                      select, show, state, struct, test, TraceError, tuple_, unit)
 from .writer import layout, writer
 from .origins import OriginMap, trace_origins
-from .frames import FrameWindow
+from .frames import FrameWindow, NodeCosts
 from .editor import Binary, Call, Rejected, Source
 from .session import LiveError, LiveSession
 from .stream import LiveBuffer
@@ -23,4 +23,4 @@ __all__ = ["REVISION", "GRAPH_VERSION", "Binary", "Call", "Graph", "LiveBuffer",
            "format_text", "free", "invoke", "kernel", "link", "live_enabled", "reload_point", "reload_run", "reload_version", "loop", "module",
            "move", "nil_import", "owned", "raise_", "record", "ref", "ret", "rethrow",
            "scope", "select", "show", "state", "struct", "test", "TraceError", "tuple_", "unit",
-           "FrameWindow", "OriginMap", "trace_origins", "layout", "writer"]
+           "FrameWindow", "NodeCosts", "OriginMap", "trace_origins", "layout", "writer"]

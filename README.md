@@ -66,6 +66,15 @@ void. A successful trace is cached. On failure, inspect
 `TraceError.diagnostic` for the graph, helper, operation, path and line,
 fix the binding and try again. The original exception is its cause.
 
+Use `@fn(share_literals=True)` or `Graph(..., share_literals=True)`
+to reuse implicit integer and Boolean operands in a hot function. For
+example, `(x + 7) * 7` can reference a single graph literal twice.
+The first use creates a node. Later uses reuse it only where it remains
+visible. Nothing moves out of a branch or loop. A shared literal has
+one origin and editing it affects all consumers. Inspect `Source.users`
+before editing. Use `current()(7)` for a separate tuning point. Explicit
+literals, floats and text retain individual IDs. Sharing is off by default.
+
 ```python
 from hive import fn, layout, unit, writer
 
@@ -523,6 +532,34 @@ lines. This combines same-named helpers within a generator path and
 graph function. Each cost is charged once. Unmapped work is included in
 `unattributed`. A missing or stale digest on a requested graph prevents
 these two views while ordinary function and target queries remain usable.
+
+### Rank the operations on one line
+
+A line may expand to several branches or repeated writes. Use
+`OriginMap.find` for every generated ID and `NodeCosts` for the ones
+that contributed to a measured cost. For a profiled VM paused after
+warmup, supply the same `maps` used to start its session.
+
+```python
+from hive import NodeCosts
+
+costs = NodeCosts(origins=maps, sort="instructions")
+for _ in range(24):
+    vm.rerun()
+    costs.record(vm.profile)
+window = vm.profile(frames=24, group="origin", sort="instructions")
+for row in window["hotspots"]:
+    print(row["path"], row["line"], costs.at(row, limit=3))
+```
+
+Each returned node includes the operation, ID, total and per-frame mean.
+The highest costs come first. Add `remainder` to the listed totals to
+recover the line total. A node skipped for part of the window contributes
+zero on those runs. The collector keeps one sum per contributing node
+for up to 120 consecutive frames and 16,384 nodes. It accepts saved full
+receipts too. Use a new collector on reload and query it with rows from
+the matching window. The total and mean are checked, but two executions
+could have the same costs.
 
 ## Profile graph nodes
 
