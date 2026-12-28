@@ -343,6 +343,8 @@ class FrameWindow:
     of maps per filename to cover several generated revisions.
     Use paired=True to compare the same run numbers across a reload and
     rank work added and saved per group before averaging can cancel it.
+    Use end_run=N to end each selected window at a retained run, inclusive.
+    Set frames=1 to inspect that run alone without advancing the VM.
     The caller is responsible for replaying equivalent inputs.
     Queries are passive and never rerun user code.
     """
@@ -513,10 +515,23 @@ def _paired(previous, current, budget):
     return result
 
 
+def _window(samples, generation, frames, end_run):
+    if end_run is None:
+        return samples[-frames:]
+    # record() requires consecutive run numbers. Only a prefix can be evicted.
+    if not samples[0].run <= end_run <= samples[-1].run:
+        raise ValueError(f"run {end_run} is not retained in generation {generation} "
+                         f"(available {samples[0].run}..{samples[-1].run})")
+    stop = end_run - samples[0].run + 1
+    return samples[max(0, stop - frames):stop]
+
+
 def _report(pid, generation, current, previous, *, frames=120, group="function",
-            budget_ms=None, sort=None, limit=10, compare=True, paired=False):
+            budget_ms=None, sort=None, limit=10, compare=True, paired=False, end_run=None):
     if type(frames) is not int or not 1 <= frames <= _MAX_FRAMES:
         raise ValueError("frames must be an integer from 1 to 120")
+    if end_run is not None and (type(end_run) is not int or end_run < 1):
+        raise ValueError("end_run must be a positive integer")
     if type(limit) is not int or not 1 <= limit <= 128:
         raise ValueError("limit must be an integer from 1 to 128")
     if group not in ("function", "file", "target", "origin", "helper") or type(compare) is not bool:
@@ -527,6 +542,9 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         raise ValueError("paired must be a boolean")
     if paired and (not compare or not previous):
         raise ValueError("paired windows require compare=True and a previous generation")
+    current = _window(current, generation, frames, end_run)
+    if compare and previous:
+        previous = _window(previous, generation - 1, frames, end_run)
     if group == "target":
         if sort is not None and sort != "calls":
             raise ValueError("group='target' requires sort='calls'")
@@ -539,7 +557,6 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         if type(budget_ms) not in (float, int) or not 0.000001 <= budget_ms <= 1e12:
             raise ValueError("budget_ms must be finite and at least one nanosecond")
         budget = round(budget_ms * 1_000_000)
-    current, previous = current[-frames:], previous[-frames:]
     info, costs, late = _aggregate(current, generation, metric, group, budget)
 
     def identity(key):

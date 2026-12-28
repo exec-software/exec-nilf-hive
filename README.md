@@ -857,6 +857,28 @@ The query's `limit` applies independently to each side. Add its
 `groups["unattributed"][side]` separately when reconciling to the frame
 delta. Changing attribution can move cost between these buckets.
 
+To inspect a spike, keep the completed receipt and select the same run
+in both generations. This example also retrieves the four preceding
+ticks when they are available.
+
+```python
+receipt = vm.profile
+window = receipt(frames=120, paired=True, sort="instructions")
+run = window["paired"]["metrics"]["instructions"]["max_run"]
+tick = receipt(frames=1, end_run=run, paired=True, sort="instructions")
+lead_in = receipt(frames=5, end_run=run, compare=False, sort="instructions")
+print(run, tick["changes"], lead_in["first_run"])
+```
+
+`end_run` is inclusive. It also accepts a group's `max_run` or the
+window's `slowest_run`. Each compared generation must retain the exact
+endpoint. A missing run raises `ValueError` with the available range.
+Use `compare=False` if only the current generation matters. The start
+can be shorter than requested after eviction. Check `first_run` and
+`frames`, especially when excluding warmup. The paired query still
+requires identical selected runs. Omitting `end_run` keeps the usual
+latest windows. No query advances the VM or replays a frame.
+
 Rank by `time`, `instructions`, `allocated`, `objects`, `calls`, `raises`,
 `rethrows` or `errors`. The default is instruction time for timed
 profiles and instructions for `profile="counts"`. Function rankings
