@@ -156,7 +156,17 @@ def move(owner): return current().move(owner)
 def borrow(owner, *, mutable=False): return current().borrow(owner, mutable=mutable)
 def alloc(kind, count): return current().alloc(kind, count)
 def free(pointer): current().free(pointer)
-def loop(body): current().loop(body)
+
+
+def loop(body=None, *, hoist_literals=False):
+    """Trace a loop, optionally binding implicit integer and Boolean operands once."""
+    if type(hoist_literals) is not bool:
+        raise TypeError("hoist_literals must be a boolean")
+    if body is None:
+        return lambda f: current().loop(f, hoist_literals=hoist_literals)
+    current().loop(body, hoist_literals=hoist_literals)
+
+
 def break_if(test): current().break_if(test)
 def branch(test, yes, no=None): current().branch(test, yes, no)
 
