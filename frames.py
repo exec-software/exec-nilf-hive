@@ -210,7 +210,8 @@ class NodeCosts:
     """Accumulate one additive cost per measured node in a single generation.
 
     Call record(vm.profile) once for each consecutive run of interest, then
-    pass at() a hotspot from group="origin" for the same runs and metric.
+    pass at() or operations() a hotspot from group="origin" for the same
+    runs and metric. Use at() for IDs and operations() for grouped costs.
     Start a new collector after reload. No raw frame is retained.
     """
 
@@ -280,8 +281,7 @@ class NodeCosts:
         self._fields, self._metric, self._names = fields, metric, names
         self._frames += 1
 
-    def at(self, row, *, limit=3):
-        """Rank positive node costs at a measured generator line, including the omitted cost."""
+    def _line_costs(self, row, limit):
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("limit must be an integer from 1 to 128")
         if not self._frames:
@@ -295,6 +295,11 @@ class NodeCosts:
         if (not matches or type(row.get("total")) is not int or row["total"] != total
                 or type(row.get("mean")) not in (int, float) or row["mean"] != total / self._frames):
             raise ValueError("hotspot does not match the measured node costs")
+        return matches, total
+
+    def at(self, row, *, limit=3):
+        """Rank positive node costs at a measured generator line, including the omitted cost."""
+        matches, total = self._line_costs(row, limit)
         matches.sort(key=lambda item: (-item[0], item[1]))
         nodes = []
         for cost, key, op, operator in matches[:limit]:
@@ -304,6 +309,28 @@ class NodeCosts:
             nodes.append(node)
         return dict(nodes=nodes, total=total, remainder=total - sum(n["total"] for n in nodes),
                     truncated=len(matches) > limit)
+
+    def operations(self, row, *, limit=3):
+        """Group every contributing node on a measured line by operation and operator."""
+        matches, total = self._line_costs(row, limit)
+        groups = {}
+        for cost, _, op, operator in matches:
+            amount, count = groups.get((op, operator), (0, 0))
+            groups[op, operator] = amount + cost, count + 1
+
+        def order(key):
+            # Break ties by name, then missing, numeric and textual operators.
+            op, operator = key
+            return -groups[key][0], op, operator is not None, isinstance(operator, str), operator
+
+        operations = []
+        for op, operator in sorted(groups, key=order)[:limit]:
+            cost, count = groups[op, operator]
+            item = dict(op=op, nodes=count, total=cost, mean=cost / self._frames)
+            if operator is not None:
+                item["operator"] = operator
+            operations.append(item)
+        return dict(operations=operations, remainder=total - sum(item["total"] for item in operations))
 
 
 class FrameWindow:
