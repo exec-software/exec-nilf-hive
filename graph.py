@@ -13,6 +13,7 @@ from struct import pack
 
 if __package__:
     from .hvb import field, node
+    from .origins import _ACTIVE
 else:
     from hvb import field, node
 
@@ -135,6 +136,8 @@ class Graph:
     """One function. Arguments are names (default i32) or (name, type[, 'ref'])."""
 
     def __init__(self, name="main", args=(), result="i32", *, public=False, proofs=(), generics=()):
+        trace = _ACTIVE.get() if __package__ else None
+        self._locations = (trace._marker, {}) if trace and trace._marker is not None else None
         self._header = (b"\xf4" if public else b"") + field(name)
         for param in generics:
             label, *bounds = (param,) if isinstance(param, str) else param
@@ -180,6 +183,12 @@ class Graph:
         key = self._reserve()
         previous = uint(self._effect) if effect else b""
         self._records.extend(instruction(op, key, previous, *fields))
+        if self._locations is not None:
+            trace = _ACTIVE.get()
+            if trace is not None and trace._marker is self._locations[0]:
+                stack = trace._stack()
+                if stack:
+                    self._locations[1][key] = stack
         if effect:
             self._effect = key
         if value:
@@ -485,8 +494,16 @@ class Graph:
         return node(OP["graph"], bytes([GRAPH_VERSION]), self._records)
 
     def __bytes__(self):
-        return node(OP["function_decl"], self._header, field(self.result) if self.result else b"",
-                    *self._proofs, self.body())
+        return self._declaration(node(OP["function_decl"], self._header,
+                                      field(self.result) if self.result else b"",
+                                      *self._proofs, self.body()))
+
+    def _declaration(self, data):
+        if self._locations is not None:
+            trace = _ACTIVE.get()
+            if trace is not None and trace._marker is self._locations[0]:
+                trace._register(data, self._locations[1])
+        return data
 
 
 def kernel(name, args, compute, result="i32", public=False):

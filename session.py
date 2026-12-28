@@ -47,14 +47,15 @@ class LiveSession:
     frame. The latest probe belongs to the current run. state holds the
     migration receipt from the last accepted code revision, when present.
     With profile=True, profile holds the last completed VM frame. Choose
-    profile="counts" to skip per-instruction clock reads. A rejected
+    profile="counts" to skip per-instruction clock reads. Supply origins
+    keyed by profile filename to query generator lines. A rejected
     edit or state inspection leaves it intact. Use a context manager or
     explicitly call close().
     """
 
     def __init__(self, entry=None, *, project=None, djinn=None, sdk=None, source=None,
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
-                 cwd=None, stdin=None, stdout=None, stderr=None, _buffered=False):
+                 origins=None, cwd=None, stdin=None, stdout=None, stderr=None, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -76,12 +77,14 @@ class LiveSession:
 
         if type(profile) is not bool and not (type(profile) is str and profile == "counts"):
             raise TypeError("profile must be a boolean or 'counts'")
+        if origins is not None and not profile:
+            raise ValueError("origins require profile=True or 'counts'")
         self._profiling = profile
         self._profile_rows = []
         self.profile = None
         if profile:
             from .frames import FrameWindow
-            self._history = FrameWindow()
+            self._history = FrameWindow(origins=origins)
         self.pid = self.probe = self.status = self.last = self.state = None
         self.generation = self.run = 0
         self._at_boundary = False

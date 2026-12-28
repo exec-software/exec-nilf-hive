@@ -352,8 +352,8 @@ def test(description, *, kind="unit"):
         try:
             if body() is not None:
                 raise TypeError("a test body cannot return a value")
-            return node(OP["test_block"], field(description), bytes([kinds.index(kind)]),
-                        graph.body())
+            return graph._declaration(node(OP["test_block"], field(description),
+                                           bytes([kinds.index(kind)]), graph.body()))
         finally:
             _current.reset(token)
     return trace

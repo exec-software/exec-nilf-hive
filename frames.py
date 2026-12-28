@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
+import re
 
 
 # Bound both the number of frames and the cost of unusually wide images.
@@ -20,13 +22,79 @@ class _Sample:
     targets: dict
     names: int
     error: str = ""
+    origins: dict = None
+    origin_error: str = ""
 
     @property
     def entries(self):
-        return len(self.groups) + len(self.targets)
+        return len(self.groups) + len(self.targets) + (len(self.origins) if self.origins else 0)
 
 
-def _collapse(report):
+def _origin_maps(origins):
+    if origins is None:
+        return {}
+    from .origins import OriginMap
+
+    if not isinstance(origins, Mapping) or not origins:
+        raise ValueError("origins must map graph filenames to bound origin maps")
+    index = {}
+    count = names = 0
+    for file, maps in origins.items():
+        if not isinstance(file, str) or not file.lower().endswith(".hvb"):
+            raise ValueError("expected an exact .hvb profile filename")
+        versions = index[file] = {}
+        names += len(file.encode())
+        for bound in maps if isinstance(maps, tuple) else (maps,):
+            if not isinstance(bound, OriginMap):
+                raise TypeError("expected a bound OriginMap or a tuple of maps")
+            digest = bound.digest
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError("invalid origin map digest")
+            if digest in versions:
+                raise ValueError(f"duplicate origin map for {file}")
+            count += 1
+            names += len(digest)
+            if count > _MAX_GROUPS or names > _MAX_NAMES:
+                raise ValueError("origin map index exceeds the history limit")
+            versions[digest] = bound
+        if not versions:
+            raise ValueError("expected at least one origin map per graph")
+    return index
+
+
+def _origin_groups(report, maps, fields, group_limit, name_limit):
+    digests = report.get("graph_digests")
+    selected, groups = {}, {}
+    names = 0
+    for row in report["sites"]:
+        file = row["file"]
+        if file not in maps:
+            continue
+        if file not in selected:
+            digest = digests.get(file) if isinstance(digests, dict) else None
+            if not isinstance(digest, str):
+                raise ValueError(f"missing graph digest for {file}")
+            if digest not in maps[file]:
+                raise ValueError(f"origin map does not match the graph digest for {file}")
+            selected[file] = maps[file][digest]
+        if row["id"] is None:
+            continue
+        point = selected[file].locate(row["function"], row["id"])
+        if point is None:
+            continue
+        key = file, row["function"], point["path"], point["helper"], point["line"]
+        if key not in groups:
+            names += sum(len(part.encode()) for part in key[:-1])
+            if names > name_limit or len(groups) >= group_limit:
+                raise ValueError("origin groups exceed the history limit")
+            groups[key] = dict.fromkeys(fields, 0)
+        costs = groups[key]
+        for metric in costs:
+            costs[metric] += row[metric]
+    return groups, names
+
+
+def _collapse(report, maps):
     from .profile import _BOUNDARY_FIELDS, _counter, _index, summary
 
     # Check every original counter, including rows outside the requested
@@ -69,10 +137,21 @@ def _collapse(report):
                 targets[key] = targets.get(key, 0) + row["calls"]
         if names > _MAX_NAMES or len(groups) + len(targets) > _MAX_GROUPS:
             raise ValueError("frame groups exceed the history limit")
+    origins, origin_error = None, ""
+    if maps:
+        # A stale map invalidates only the optional origin attribution.
+        try:
+            origins, extra = _origin_groups(report, maps, totals,
+                                            _MAX_GROUPS - len(groups) - len(targets),
+                                            _MAX_NAMES - names)
+            names += extra
+        except ValueError as exc:
+            origin_error = str(exc)
     if "boundary" in report:
         totals.update({k: _counter(report["boundary"].get(k)) for k in _BOUNDARY_FIELDS})
     totals["untimed_instructions"] = report["untimed_instructions"]
-    return _Sample(report["run"], totals, groups, targets, names)
+    return _Sample(report["run"], totals, groups, targets, names,
+                   origins=origins, origin_error=origin_error)
 
 
 class _Frames:
@@ -110,10 +189,13 @@ class FrameWindow:
     Feed saved, full frame profiles in VM order with record(). Or query a
     profiled LiveSession directly with vm.profile(frames=120, budget_ms=16.67).
     Query group="target" for measured calls by file, caller and target.
+    For groups "origin" and "helper", pass origins={"scene.hvb": bound_map} or a tuple
+    of maps per filename to cover several generated revisions.
     Queries are passive and never rerun user code.
     """
 
-    def __init__(self):
+    def __init__(self, *, origins=None):
+        self._maps = _origin_maps(origins)
         self._pid = self._generation = None
         self._current, self._previous = _Frames(), _Frames()
 
@@ -137,7 +219,7 @@ class FrameWindow:
         try:
             if report.get("status") != "completed":
                 raise ValueError("incomplete frame")
-            sample = _collapse(report)
+            sample = _collapse(report, self._maps)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             # Keep the original report readable for diagnosis, even if this
             # interval cannot participate in a complete multi-frame result.
@@ -160,6 +242,14 @@ def _stats(values):
 
 
 def _costs(sample, group, metric):
+    if group in ("origin", "helper"):
+        if sample.origin_error:
+            raise ValueError(f"cannot attribute run {sample.run}: {sample.origin_error}")
+        if sample.origins is None:
+            raise ValueError("supply origins when creating the live session or frame window")
+        for key, row in sample.origins.items():
+            yield (key if group == "origin" else key[:-1]), row[metric]
+        return
     if group == "target":
         yield from sample.targets.items()
         return
@@ -218,8 +308,8 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         raise ValueError("frames must be an integer from 1 to 120")
     if type(limit) is not int or not 1 <= limit <= 128:
         raise ValueError("limit must be an integer from 1 to 128")
-    if group not in ("function", "file", "target") or type(compare) is not bool:
-        raise ValueError("use group='function', 'file' or 'target' and a boolean compare")
+    if group not in ("function", "file", "target", "origin", "helper") or type(compare) is not bool:
+        raise ValueError("use group='function', 'file', 'target', 'origin' or 'helper' and a boolean compare")
     if not current:
         raise ValueError("no completed frames")
     if group == "target":
@@ -240,6 +330,8 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
     info, costs, late = _aggregate(current, generation, metric, group, budget)
 
     def identity(key):
+        if group in ("origin", "helper"):
+            return dict(zip(("file", "function", "path", "helper", "line"), key))
         return dict(zip(("file", "function", "target"), key))
 
     def rank(totals, n):

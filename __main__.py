@@ -7,6 +7,7 @@ import sys
 
 from . import GRAPH_VERSION, REVISION
 from .editor import Binary, Call, Rejected, Source
+from .origins import OriginMap
 
 
 def main():
@@ -18,6 +19,8 @@ def main():
     parser.add_argument("function", nargs="?")
     parser.add_argument("id", nargs="?", type=int)
     parser.add_argument("-I", dest="includes", action="append", default=[])
+    parser.add_argument("--origins", type=Path, metavar="MAP",
+                        help="include author locations for a node, slice or eager-call query")
     position = parser.add_mutually_exclusive_group()
     position.add_argument("--offset", type=int, help="zero-based diagnostic byte offset")
     position.add_argument("--line", type=int, help="one-based NIL runtime or debugger location")
@@ -66,8 +69,12 @@ def main():
         parser.error("--limit requires a listing, --slice or --diff")
     if (args.apply or args.o is not None) and not editing:
         parser.error("publication requires an edit")
+    node_query = not editing and (locating or args.id is not None)
+    if args.origins is not None and not (node_query or args.eager_calls):
+        parser.error("--origins requires a read-only node, --slice or --eager-calls query")
     try:
         source = Source(args.path, includes=args.includes)
+        origins = OriginMap.load(args.origins, source) if args.origins is not None else None
         if locating:
             location = source.locate(args.offset if args.offset is not None else args.line - 1)
             if location is None:
@@ -78,6 +85,10 @@ def main():
         elif args.eager_calls:
             result = source.eager_calls(args.function, limit=32 if args.limit is None else args.limit,
                                         skip=args.skip or 0)
+            if origins is not None:
+                for row in result["calls"]:
+                    row["origin"] = origins.locate(row["function"], row["call"])
+                    row["select_origin"] = origins.locate(row["function"], row["select"])
         elif args.find_int is not None:
             skip = args.skip or 0
             limit = 32 if args.limit is None else args.limit
@@ -93,6 +104,12 @@ def main():
         elif args.slice:
             result = source.slice(args.function, args.id, args.slice, effects=args.effects,
                                   limit=32 if args.limit is None else args.limit)
+            if origins is not None:
+                result["origins"] = {}
+                for key, *_ in result["nodes"]:
+                    origin = origins.locate(args.function, key)
+                    if origin is not None:
+                        result["origins"][str(key)] = origin
         else:
             if args.rewire:
                 source = source.rewire(args.function, args.id, *args.rewire)
@@ -110,6 +127,8 @@ def main():
             result = source.node(args.function, args.id)
             if locating:
                 result["function"] = args.function
+            if origins is not None:
+                result["origin"] = origins.locate(args.function, args.id)
             if editing:
                 result["saved"] = str(source.save(args.o)) if args.apply or args.o else None
         print(json.dumps(result, separators=(",", ":")))
