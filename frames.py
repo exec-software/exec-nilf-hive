@@ -314,6 +314,8 @@ class FrameWindow:
     Query group="target" for measured calls by file, caller and target.
     For groups "origin" and "helper", pass origins={"scene.hvb": bound_map} or a tuple
     of maps per filename to cover several generated revisions.
+    Use paired=True to compare the same run numbers across a reload.
+    The caller is responsible for replaying equivalent inputs.
     Queries are passive and never rerun user code.
     """
 
@@ -417,8 +419,36 @@ def _aggregate(samples, generation, metric, group, budget):
     return info, costs, late
 
 
+def _paired(previous, current, budget):
+    """Compare each retained run with its counterpart in the preceding generation."""
+    if [s.run for s in previous] != [s.run for s in current]:
+        raise ValueError("paired windows require identical run numbers")
+    metrics = {}
+    for name in current[0].totals:
+        # Subtract exact counters before taking means or nearest-rank percentiles.
+        deltas = [new.totals[name] - old.totals[name] for old, new in zip(previous, current)]
+        stats = _stats(deltas)
+        stats.update(min=min(deltas), lower=sum(d < 0 for d in deltas),
+                     higher=sum(d > 0 for d in deltas), equal=deltas.count(0))
+        for extreme in ("min", "max"):
+            stats[extreme + "_run"] = current[deltas.index(stats[extreme])].run
+        metrics[name] = stats
+    result = {"frames": len(current), "metrics": metrics}
+    if budget is not None:
+        counts = dict(met_both=0, missed_both=0, newly_missed=0, recovered=0)
+        for old, new in zip(previous, current):
+            late = new.totals["elapsed_ns"] > budget
+            if old.totals["elapsed_ns"] > budget:
+                key = "missed_both" if late else "recovered"
+            else:
+                key = "newly_missed" if late else "met_both"
+            counts[key] += 1
+        result["budget"] = counts
+    return result
+
+
 def _report(pid, generation, current, previous, *, frames=120, group="function",
-            budget_ms=None, sort=None, limit=10, compare=True):
+            budget_ms=None, sort=None, limit=10, compare=True, paired=False):
     if type(frames) is not int or not 1 <= frames <= _MAX_FRAMES:
         raise ValueError("frames must be an integer from 1 to 120")
     if type(limit) is not int or not 1 <= limit <= 128:
@@ -427,6 +457,10 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         raise ValueError("use group='function', 'file', 'target', 'origin' or 'helper' and a boolean compare")
     if not current:
         raise ValueError("no completed frames")
+    if type(paired) is not bool:
+        raise ValueError("paired must be a boolean")
+    if paired and (not compare or not previous):
+        raise ValueError("paired windows require compare=True and a previous generation")
     if group == "target":
         if sort is not None and sort != "calls":
             raise ValueError("group='target' requires sort='calls'")
@@ -461,6 +495,8 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         before, prior, _ = _aggregate(previous, generation - 1, metric, group, budget)
         if before["metrics"].keys() != info["metrics"].keys():
             raise ValueError("incompatible measurement modes across revisions")
+        if paired:
+            result["paired"] = _paired(previous, current, budget)
         # Subtract in integer space so large counters that differ by one
         # remain distinguishable even if their displayed means round alike.
         old_n, new_n = len(previous), len(current)

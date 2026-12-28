@@ -140,6 +140,7 @@ class Graph:
         if type(share_literals) is not bool:
             raise TypeError("share_literals must be a boolean")
         self._literals = {} if share_literals else None
+        self._loop_literals = None
         trace = _ACTIVE.get() if __package__ else None
         self._locations = (trace._marker, {}) if trace and trace._marker is not None else None
         self._header = (b"\xf4" if public else b"") + field(name)
@@ -183,16 +184,20 @@ class Graph:
         self._active.add(key)
         return Value(self, key, cell)
 
-    def _emit(self, op, *fields, effect=False, value=True, cell=False):
+    def _record(self, records, op, *fields):
         key = self._reserve()
-        previous = uint(self._effect) if effect else b""
-        self._records.extend(instruction(op, key, previous, *fields))
+        records.extend(instruction(op, key, *fields))
         if self._locations is not None:
             trace = _ACTIVE.get()
             if trace is not None and trace._marker is self._locations[0]:
                 stack = trace._stack()
                 if stack:
                     self._locations[1][key] = stack
+        return key
+
+    def _emit(self, op, *fields, effect=False, value=True, cell=False):
+        previous = uint(self._effect) if effect else b""
+        key = self._record(self._records, op, previous, *fields)
         if effect:
             self._effect = key
         if value:
@@ -202,13 +207,21 @@ class Graph:
         if not isinstance(item, Value):
             if cell:
                 raise TypeError("expected a cell")
-            if self._literals is not None and type(item) in (bool, int) and not self._done:
-                # Never hoist work. An enclosing definition is visible here,
-                # but a definition in a sibling or closed region is not.
-                # IDs never repeat, so a single last definition per key suffices.
+            if (not self._done and type(item) in (bool, int)
+                    and (self._literals is not None or self._loop_literals is not None)):
                 key = literal(item)
-                index = self._literals.get(key)
-                if index not in self._active:
+                index = self._literals.get(key) if self._literals is not None else None
+                if index in self._active:
+                    return uint(index)
+                if self._loop_literals is not None:
+                    # The prefix belongs to the outermost opted-in loop.
+                    # Its IDs are private to this cache, never graph handles.
+                    records, pool = self._loop_literals
+                    if key not in pool:
+                        pool[key] = self._record(records, *key)
+                    index = pool[key]
+                else:
+                    # Closed regions cannot supply an operand to a sibling.
                     index = self._emit(*key).id
                     self._literals[key] = index
                 return uint(index)
@@ -482,13 +495,22 @@ class Graph:
         self._emit("g_branch", cond, then, otherwise, effect=True, value=False)
         self._exits |= yes_exits and no_exits
 
-    def loop(self, body):
+    def loop(self, body, *, hoist_literals=False):
+        """Optionally bind implicit integer and Boolean constants before this loop."""
+        if type(hoist_literals) is not bool:
+            raise TypeError("hoist_literals must be a boolean")
+        outer = self._loop_literals
+        if hoist_literals and outer is None:
+            self._loop_literals = bytearray(), {}
         self._loop_breaks.append(False)
         try:
             region, _ = self._region(body)
+            if self._loop_literals is not outer:
+                self._records.extend(self._loop_literals[0])
             self._emit("g_loop", region, effect=True, value=False)
             self._exits |= not self._loop_breaks[-1]
         finally:
+            self._loop_literals = outer
             self._loop_breaks.pop()
 
     def break_if(self, test):

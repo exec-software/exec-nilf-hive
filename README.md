@@ -75,6 +75,14 @@ one origin and editing it affects all consumers. Inspect `Source.users`
 before editing. Use `current()(7)` for a separate tuning point. Explicit
 literals, floats and text retain individual IDs. Sharing is off by default.
 
+For a hot loop, use `@loop(hoist_literals=True)` or
+`g.loop(body, hoist_literals=True)`. This option binds implicit integers
+and Booleans once before entering the loop, including operands in nested
+branches and loops. It works independently of function-wide sharing.
+The outermost opted-in loop owns these bindings. Even a skipped branch
+pays the one-time cost. Explicit literals such as `current()(7)` stay in
+place. Regenerate source maps when changing either option.
+
 ```python
 from hive import fn, layout, unit, writer
 
@@ -798,6 +806,17 @@ generations. Large graphs can shorten the window. The default comparison
 uses per-frame means for the same file and function across consecutive
 generations. A renamed function appears as removal and addition.
 Use `compare=False` for only the current generation.
+
+When replaying identical inputs across a reload, use
+`vm.profile(frames=120, paired=True, budget_ms=1000/24)`. The selected
+windows must have identical run numbers. Exclude warmup and check
+`report["paired"]["frames"]` against your expected count. Run numbers
+alone cannot establish equivalent inputs or state.
+`report["paired"]["metrics"]["instructions"]` gives lower, equal and
+higher counts, the runs with extreme changes and percentiles of the
+individual signed differences (current minus previous). With a budget,
+`report["paired"]["budget"]` also counts newly missed and recovered
+deadlines. The same query works on a saved `FrameWindow`.
 
 Rank by `time`, `instructions`, `allocated`, `objects`, `calls`, `raises`,
 `rethrows` or `errors`. The default is instruction time for timed
