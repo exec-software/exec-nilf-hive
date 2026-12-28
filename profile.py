@@ -231,6 +231,7 @@ def capture(entry, *, includes=(), args=(), timeout=180, profiler=None, counts_o
 
 FRAME_SCHEMA = "nil.frame-profile.v1"
 _FRAME_FIELDS = ("ns", "instructions", "allocated_bytes", "allocated_objects", "raises", "rethrows")
+_BOUNDARY_FIELDS = ("elapsed_ns", "live_bytes", "live_objects", "collections")
 
 
 class _Frame:
@@ -294,6 +295,8 @@ class _Frame:
                   "totals": totals, "untimed_instructions": self.end["untimed_instructions"],
                   "truncated": self.end["truncated"],
                   "unresolved_graphs": self.sources.unresolved}
+        if any(k in self.end for k in _BOUNDARY_FIELDS):
+            report["boundary"] = {k: _counter(self.end.get(k)) for k in _BOUNDARY_FIELDS}
         return _finish_timing(report, self.end)
 
 

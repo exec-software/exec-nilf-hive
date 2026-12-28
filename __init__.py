@@ -4,7 +4,9 @@ from .author import (all_of, alloc, any_of, array, asm, attempt, borrow, branch,
                      cell, check, choose, current, fn, format_text, free, invoke,
                      live_enabled, reload_point, reload_run, reload_version,
                      loop, move, nil_import, owned, raise_, ref, ret, rethrow, scope,
-                     select, show, state, struct, test, tuple_, unit)
+                     select, show, state, struct, test, TraceError, tuple_, unit)
+from .writer import layout, writer
+from .frames import FrameWindow
 from .editor import Binary, Call, Rejected, Source
 from .session import LiveError, LiveSession
 from .stream import LiveBuffer
@@ -19,4 +21,5 @@ __all__ = ["REVISION", "GRAPH_VERSION", "Binary", "Call", "Graph", "LiveBuffer",
            "call", "cell", "check", "choose", "current", "ensures", "fn",
            "format_text", "free", "invoke", "kernel", "link", "live_enabled", "reload_point", "reload_run", "reload_version", "loop", "module",
            "move", "nil_import", "owned", "raise_", "record", "ref", "ret", "rethrow",
-           "scope", "select", "show", "state", "struct", "test", "tuple_", "unit"]
+           "scope", "select", "show", "state", "struct", "test", "TraceError", "tuple_", "unit",
+           "FrameWindow", "layout", "writer"]
