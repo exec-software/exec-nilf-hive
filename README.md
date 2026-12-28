@@ -108,6 +108,14 @@ of each record. RGB is packed from 0 through 0xFFFFFF. Invalid literals
 fail during authoring. An invalid cursor, runtime field or short buffer
 sets `used` to -1 and all later emits leave the array alone.
 
+For hot writers, try `writer(out, stroke, start=at, short_circuit=True)`.
+It stops validation on the first failed check and writes only complete
+records. Expressions supplied to `emit` are already evaluated. Each
+attempt with a valid cursor checks the current buffer length. Signed
+integers must still fit i32 exactly and RGB must fit 24 bits. This option
+changes the generated graph and its IDs. Regenerate maps and compare the
+two versions on your workload. The default keeps existing graph bytes.
+
 Operations on host literals alone fold in Python. Use `current()(6) * 7`
 to keep both literals independently editable. Runtime branch and loop
 bodies are callbacks to `branch(test, yes, no)` and `loop(body)`.
@@ -558,6 +566,7 @@ for _ in range(24):
 window = vm.profile(frames=24, group="origin", sort="instructions")
 for row in window["hotspots"]:
     print(row["path"], row["line"], costs.at(row, limit=3))
+    print(costs.operations(row, limit=3))
 ```
 
 Each returned node includes the operation, ID, total and per-frame mean.
@@ -568,6 +577,13 @@ for up to 120 consecutive frames and 16,384 nodes. It accepts saved full
 receipts too. Use a new collector on reload and query it with rows from
 the matching window. The total and mean are checked, but two executions
 could have the same costs.
+
+Use `operations` to see the cost of a repeated operation across all IDs
+on the line, including ones omitted by `at`. Each group has `op`, an
+optional `operator`, the count of contributing IDs in `nodes`, `total`
+and the mean per frame. The limit applies after grouping. Add the
+grouped report's own `remainder` to its totals to recover the line cost.
+These are two views of the same work. Counting both would double it.
 
 ## Profile graph nodes
 
