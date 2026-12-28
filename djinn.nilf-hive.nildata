@@ -1,0 +1,30 @@
+nildata 1
+object
+  schema is "djinn.project.v1"
+  name is "nilf-hive"
+  version is "v1-rc.1"
+  build is an object
+    driver is "cmake-unit"
+    packageFiles is an array
+      item is "README.md"
+      item is "SECURITY.md"
+      item is "__init__.py"
+      item is "__main__.py"
+      item is "_rerun.py"
+      item is "author.py"
+      item is "contributors.md"
+      item is "debug.py"
+      item is "editor.py"
+      item is "graph.py"
+      item is "hvb.py"
+      item is "journal.py"
+      item is "live.py"
+      item is "profile.py"
+      item is "recover.py"
+      item is "samples"
+      item is "session.py"
+      item is "stream.py"
+      item is "ui.py"
+    end array
+  end object
+end object
