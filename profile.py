@@ -584,7 +584,7 @@ def main(argv=None, *, profiler=None):
             sdk = None
         return regress(argv[1:], sdk=sdk, prog="nilprofile --regress")
     parser = _Parser(prog="nilprofile", description=__doc__, allow_abbrev=False,
-                     epilog="For live graph regression run nilprofile --regress --help. "
+                     epilog="For graph or source-line regression run nilprofile --regress --help. "
                             "Pass program arguments after --. Runs trusted programs with normal file effects.")
     parser.add_argument("entry", type=Path, nargs="?", help="Hivemind, Ny or Matrix source")
     parser.add_argument("-I", dest="includes", action="append", default=[], help="add import directory")

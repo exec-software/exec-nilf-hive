@@ -1305,6 +1305,60 @@ profiles, clipped output, clipped slices and clipped locals fail.
 An untaken branch can legitimately have no value. Use `--require-all`
 when every upstream input should be visible.
 
+### Compare Ny and Matrix source lines
+
+Use `--lines` for a program written entirely in Ny or Matrix, or to
+check the text part of a mixed program. The default graph check still
+requires graph stops. From [samples/lines](samples/lines), use these
+two standalone applications to try both scopes.
+
+```sh
+work="$(mktemp -d)"
+"$NIL_SDK/nilprofile" --regress main.ny --lines --state total --save "$work/ny.json"
+"$NIL_SDK/nilprofile" --regress main.ny --lines --state total --against "$work/ny.json"
+"$NIL_SDK/nilprofile" --regress main.matrix --line main.matrix:6 --state main::total
+```
+
+The Ny example visits four lines and observes `bias` twice. The Matrix
+example inspects just the line that prints the answer. In both programs
+the warmup leaves `total` at one. Each replay increments it to two.
+Change both threes in a copy of `main.ny` to fours and repeat the
+comparison. The answer stays two. The diagnostic identifies `bias` on
+line five without printing either value.
+
+`--lines` discovers executed Ny and Matrix lines, including project
+imports. It skips VM bookkeeping and the SDK's `nilstd/` namespace.
+Alternatively, repeat `--line FILE:N` to require particular stops.
+Paths are relative to the entry's directory, including for Djinn
+projects. Line numbers start at one. The comparison requires the same
+selection and checkpoint names. An unexecuted selection fails.
+
+```python
+from hive import LiveSession, capture_lines, compare_probes
+
+with LiveSession("main.ny", profile="counts", stdout_limit=256) as vm:
+    vm.wait()
+    mark = vm.checkpoint("total")
+    lines = [("main.ny", 5)]
+    before = capture_lines(vm, mark, lines=lines)
+    assert before["state"]["total"] == {"type": "i32", "before": 1, "after": 2}
+    compare_probes(capture_lines(vm, mark, lines=lines), before)
+```
+
+The `nil.lines.v1` reference compares first-hit local previews,
+checkpoint values before and after execution, stdout and exit status.
+Checkpoint text uses hexadecimal bytes. An empty local table is valid,
+especially for scratchpads with globals. The debugger bounds aggregate
+previews and summarizes pointers and large or binary strings. A match
+covers those visible observations only. Source edits can move lines.
+Update selectors deliberately when that happens.
+
+Use the same limits and precautions as for graph replay. Each selected
+line costs one additional run. Only checkpointed globals reset.
+References contain private data. If Djinn closes before sending an
+event, check `djinn audit` in the project directory and the build log.
+Use a fresh project setup when moving the sources to another directory.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including

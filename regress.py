@@ -1,4 +1,4 @@
-"""Replay executed Hivemind graph sites and compare their visible inputs."""
+"""Replay Hivemind graph sites or Ny and Matrix source lines and compare debugger observations."""
 
 import argparse
 import json
@@ -10,14 +10,21 @@ import sys
 
 from . import _rerun
 from .profile import _save
-from .regression import (MAX_REPORT_BYTES, MAX_SITES, ProbeMismatch,
-                         capture_probes, compare_probes, validate_probes)
+from .regression import (LINE_SCHEMA, MAX_REPORT_BYTES, MAX_SITES, ProbeMismatch, _selection,
+                         capture_lines, capture_probes, compare_probes, validate_probes)
 from .session import LiveSession
 
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
         self.exit(2, json.dumps({"error": message}) + "\n")
+
+
+def _line(text):
+    name, _, number = text.rpartition(":")
+    if not name or not number.isascii() or not number.isdecimal():
+        raise argparse.ArgumentTypeError("expected FILE:N with a positive line number")
+    return name, int(number)
 
 
 def _reference(path):
@@ -63,11 +70,15 @@ def main(argv=None, *, sdk=None, prog=None):
                         default=[], help="add an import directory for a direct entry")
     parser.add_argument("--state", action="append", default=[], metavar="NAME",
                         help="restore this mutable global after warmup before each replay (repeatable)")
-    parser.add_argument("--probe-limit", type=int, default=32,
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--lines", action="store_true", help="compare executed Ny and Matrix lines and checkpoint state")
+    scope.add_argument("--line", metavar="FILE:N", type=_line, action="append",
+                       help="compare one entry-relative source line (repeatable, one-based)")
+    scope.add_argument("--function", metavar="NAME", help="probe a single function name across graph files")
+    parser.add_argument("--probe-limit", type=int,
                         help="bound on upstream nodes and edges per site (default 32)")
     parser.add_argument("--max-sites", type=int, default=128,
                         help="reject a larger capture instead of sampling (default 128)")
-    parser.add_argument("--function", metavar="NAME", help="probe a single function name across graph files")
     parser.add_argument("--timeout", type=float, default=30, help="seconds per live operation (default 30)")
     parser.add_argument("--require-all", action="store_true",
                         help="require every upstream value to be visible for straight-line graphs")
@@ -86,39 +97,55 @@ def main(argv=None, *, sdk=None, prog=None):
         parser.error("choose a new --save file")
     if args.function == "":
         parser.error("--function needs a nonempty name")
-    if not 1 <= args.probe_limit <= _rerun.MAX_PROBE_LIMIT:
+    line_mode = args.lines or args.line is not None
+    if line_mode and (args.probe_limit is not None or args.require_all):
+        parser.error("--probe-limit and --require-all apply only to graph probes")
+    if args.probe_limit is not None and not 1 <= args.probe_limit <= _rerun.MAX_PROBE_LIMIT:
         parser.error(f"--probe-limit must be between 1 and {_rerun.MAX_PROBE_LIMIT}")
     if not 1 <= args.max_sites <= MAX_SITES:
         parser.error(f"--max-sites must be between 1 and {MAX_SITES}")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
-    if args.state:
-        try:
+    try:
+        selection = _selection(args.line, args.max_sites)
+        if args.state:
             _rerun.inspect(0, 0, args.state)
-        except ValueError as error:
-            parser.error(str(error))
+    except ValueError as error:
+        parser.error(str(error))
 
     try:
         # Check the saved data before running even the warmup frame.
         reference = _reference(args.against) if args.against else None
+        if reference and (reference["schema"] == LINE_SCHEMA) != line_mode:
+            parser.error("choose the same graph or line mode as the reference")
+        if reference and line_mode:
+            if reference["selection"] != selection:
+                parser.error("use the same --lines or --line selection as the reference")
+            if set(args.state) != reference["state"].keys():
+                parser.error("use the same --state names as the line reference")
         if reference and reference.get("function") != args.function:
             parser.error("use the same --function selection as the reference")
         with LiveSession(args.entry, project=args.project, djinn=args.djinn, includes=args.includes, sdk=sdk,
                          args=argv[cut + 1:], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          wait_for_fix=False, profile="counts", stdout_limit=_rerun.MAX_STDOUT,
-                         probe_limit=args.probe_limit) as vm:
+                         probe_limit=args.probe_limit or 32) as vm:
             vm.wait(timeout=args.timeout)
             mark = vm.checkpoint(*args.state, timeout=args.timeout) if args.state else None
-            result = capture_probes(vm, mark, function=args.function, max_sites=args.max_sites,
-                                    require_all=args.require_all, timeout=args.timeout)
+            if line_mode:
+                result = capture_lines(vm, mark, lines=args.line, max_sites=args.max_sites, timeout=args.timeout)
+            else:
+                result = capture_probes(vm, mark, function=args.function, max_sites=args.max_sites,
+                                        require_all=args.require_all, timeout=args.timeout)
         if reference is not None:
             compare_probes(result, reference)
         if args.save:
             _save(args.save, result)
         if not args.details:
             probes = result["matching_probes"]
-            result = dict(schema="nil.probes-summary.v1", probes=len(probes),
-                          visible_values=sum(len(p["values"]) for p in probes.values()),
+            field = "locals" if line_mode else "values"
+            schema = "nil.lines-summary.v1" if line_mode else "nil.probes-summary.v1"
+            result = dict(schema=schema, probes=len(probes),
+                          visible_values=sum(len(p[field]) for p in probes.values()),
                           instructions=sum(result["instructions"].values()))
             if reference is not None:
                 result["matched"] = True
@@ -128,8 +155,10 @@ def main(argv=None, *, sdk=None, prog=None):
             raise ValueError("probe report exceeds 64 MiB")
         print(line)
     except ProbeMismatch as error:
-        print(json.dumps({"error": str(error), "field": error.field, "site": error.site}),
-              file=sys.stderr)
+        diagnostic = {"error": str(error), "field": error.field, "site": error.site}
+        if error.local is not None:
+            diagnostic["local"] = error.local
+        print(json.dumps(diagnostic), file=sys.stderr)
         return 1
     except (KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
