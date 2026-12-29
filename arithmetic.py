@@ -12,6 +12,7 @@ from .regression import _json
 _MAX_NODES = 32
 _MAX_NUMBERS = 262144
 _INDEX = struct.Struct("!I")
+_SHORT = struct.Struct("!H")
 _WIDTH = hashlib.sha256().digest_size
 _OPERATORS = {"binary": {"+", "-", "*", "/", "%", "mod", "<<", ">>", "&", "|", "^"},
               "unary": {"-", "~"}}
@@ -21,7 +22,7 @@ def supported(kind, operator):
     return operator in _OPERATORS.get(kind, ())
 
 
-def plan(graph, site):
+def plan(graph, site, *, roots=None, completed=False):
     """Index arithmetic call arguments once per executed site, breadth first."""
     name = site["function"]
     nodes = graph._graph(name)
@@ -35,7 +36,18 @@ def plan(graph, site):
                 return op
         return None
 
-    queue = deque(key for key in nodes[site["id"]]["inputs"] if operator(nodes.get(key)) is not None)
+    def calculated(inputs):
+        return [key for key in inputs if operator(nodes.get(key)) is not None]
+
+    if roots is None:
+        inputs = nodes[site["id"]]["inputs"]
+        roots = calculated(inputs)
+        if completed:
+            # An argument to a completed call can itself be calculated by
+            # the suspended frame. Capture it only when it has arithmetic.
+            roots.extend(key for key in inputs if key in nodes and nodes[key]["name"] == "g_call"
+                         and calculated(nodes[key]["inputs"]))
+    queue = deque(roots)
     seen = set()
     result = []
     while queue and len(result) < _MAX_NODES:
@@ -55,7 +67,10 @@ def plan(graph, site):
             children = list(node["inputs"])
             queue.extend(children)
         elif kind not in ("int", "real"):
-            # Never infer dependencies through a call, load, cast or selection.
+            # Only a verified return can connect these argument expressions
+            # to the call result. Do not create static edges through the call.
+            if completed and kind == "call":
+                queue.extend(calculated(node["inputs"]))
             kind = "opaque"
         digest = hashlib.sha256(data[node["offset"]:node["end"]]).hexdigest()
         result.append((f"__hvb_{key}", [key, kind, op, children, digest]))
@@ -137,55 +152,81 @@ def widths(report):
     return [0] + [sum(len(table[code - 1]) for code in path[:-1]) for path in report["caller_paths"]]
 
 
-def validate_frame(widths, row, codes):
+def _word(row):
+    # The v4 column always uses four bytes. In v5 the pool size determines
+    # the width without an additional header, including on empty frames.
+    return _SHORT if "returns" in row and row["number_count"] <= 65535 else _INDEX
+
+
+def validate_frame(widths, row, codes, extra=0):
     count = row["number_count"]
     if type(count) is not int or not 0 <= count <= _MAX_NUMBERS:
         raise ValueError("Invalid arithmetic fingerprint count")
-    size = sum(widths[code] for code, in struct.iter_unpack("!H", codes))
-    raw = _decode(row["arithmetic"], size * _INDEX.size)
+    size = extra + sum(widths[code] for code, in struct.iter_unpack("!H", codes))
+    word = _word(row)
+    raw = _decode(row["arithmetic"], size * word.size)
     pool = _decode(row["numbers"], count * _WIDTH)
     last = 0
-    for code, in _INDEX.iter_unpack(raw):
+    for code, in word.iter_unpack(raw):
         if code > last + 1 or code > count:
             raise ValueError("Invalid arithmetic fingerprint index")
         last = max(last, code)
     if last != count or len({pool[i:i + _WIDTH] for i in range(0, len(pool), _WIDTH)}) != count:
         raise ValueError("Unused or duplicate arithmetic fingerprint")
+    return raw
 
 
 class Recording:
     """Pool numeric fingerprints per frame. Code zero means no scalar was visible."""
 
-    def __init__(self):
+    def __init__(self, groups=None):
+        self.groups = groups
         self.table = {}
         self.size = len(',"calculation_table":[]')
 
     def start(self):
         self.index = {}
         self.codes = bytearray()
+        self.returns = bytearray()
+        self.word = _SHORT if self.groups else _INDEX
 
-    def append(self, path, observations, remaining):
-        for code, records in zip(path, observations):
+    def _numbers(self, records):
+        for *_, digest in records:
+            index = 0
+            if digest is not None:
+                index = self.index.setdefault(digest, len(self.index) + 1)
+                if index > _MAX_NUMBERS:
+                    raise ValueError("More than 262144 arithmetic fingerprints in one frame")
+            if index > 65535 and self.word is _SHORT:
+                # Promote once, before appending the first four-byte index.
+                wide = bytearray(len(self.codes) * 2)
+                wide[2::4], wide[3::4] = self.codes[::2], self.codes[1::2]
+                self.codes, self.word = wide, _INDEX
+            self.codes.extend(self.word.pack(index))
+
+    def append(self, path, observations, remaining, returned=None):
+        for i, (code, records) in enumerate(zip(path, observations)):
             nodes = [[row[0], row[4]] for row in records]
             if code not in self.table:
                 self.size += len(_json(nodes)) - 2  # Empty rows are counted in the site dictionary.
                 self.table[code] = nodes
             elif self.table[code] != nodes:
                 raise ValueError("Arithmetic source changed within one revision")
-            for *_, digest in records:
-                index = 0
-                if digest is not None:
-                    index = self.index.setdefault(digest, len(self.index) + 1)
-                    if index > _MAX_NUMBERS:
-                        raise ValueError("More than 262144 arithmetic fingerprints in one frame")
-                self.codes.extend(_INDEX.pack(index))
+            self._numbers(records)
+            if self.groups:
+                self.groups.append(self.returns, code, returned[i])
+                for item in returned[i]:
+                    self._numbers(item["nodes"])
         if self.pending() > remaining:
             raise ValueError("Arithmetic reference exceeds 64 MiB")
 
     def pending(self):
-        return self.size + 4 * ((len(self.codes) + len(self.index) * _WIDTH + 2) // 3)
+        extra = self.groups.size + 4 * ((len(self.returns) + 2) // 3) if self.groups else 0
+        return self.size + extra + 4 * ((len(self.codes) + len(self.index) * _WIDTH + 2) // 3)
 
     def finish(self, row):
+        if self.groups:
+            row["returns"] = base64.b64encode(self.returns).decode("ascii")
         pool = b"".join(bytes.fromhex(key) for key in self.index)
         row.update(arithmetic=base64.b64encode(self.codes).decode("ascii"),
                    numbers=base64.b64encode(pool).decode("ascii"), number_count=len(self.index))
@@ -197,31 +238,58 @@ class Replay:
     def __init__(self, report):
         self.table = report["calculation_table"]
         self.widths = widths(report)
+        self.groups = report.get("return_table")
+        if self.groups is not None:
+            self.slots = [0] + [len(path) - 1 for path in report["caller_paths"]]
+            self.extra = [0] + [sum(len(r["nodes"]) for r in group) for _, group in self.groups]
 
     def start(self, row, codes):
+        self.word = _word(row)
         self.pool = base64.b64decode(row["numbers"])
         self.codes = base64.b64decode(row["arithmetic"])
         self.offsets = []
         offset = 0
+        if self.groups is not None:
+            self.returns = base64.b64decode(row["returns"])
+            self.positions = []
+            pos = 0
         for code, in struct.iter_unpack("!H", codes):
             self.offsets.append(offset)
-            offset += self.widths[code] * _INDEX.size
+            offset += self.widths[code] * self.word.size
+            if self.groups is not None:
+                self.positions.append(pos)
+                for _ in range(self.slots[code]):
+                    index, = struct.unpack_from("!H", self.returns, pos)
+                    pos += 2
+                    offset += self.extra[index] * self.word.size
 
     def read(self, hit, path):
         offset = self.offsets[hit - 1]
-        frames = []
-        for code in path[:-1]:
-            previous = {}
-            for key, digest in self.table[code - 1]:
-                index, = _INDEX.unpack_from(self.codes, offset)
-                offset += _INDEX.size
+        if self.groups is not None:
+            pos = self.positions[hit - 1]
+
+        def numbers(nodes):
+            nonlocal offset
+            old = {}
+            for key, digest in nodes:
+                index, = self.word.unpack_from(self.codes, offset)
+                offset += self.word.size
                 end = index * _WIDTH
-                previous[key] = (digest, self.pool[end - _WIDTH:end].hex() if index else None)
-            frames.append(previous)
-        return frames
+                old[key] = (digest, self.pool[end - _WIDTH:end].hex() if index else None)
+            return old
+
+        frames, returned = [], []
+        for code in path[:-1]:
+            frames.append(numbers(self.table[code - 1]))
+            if self.groups is not None:
+                index, = struct.unpack_from("!H", self.returns, pos)
+                pos += 2
+                group = self.groups[index - 1][1] if index else ()
+                returned.append({r["call"]: (r, numbers(r["nodes"])) for r in group})
+        return frames, returned
 
 
-def changes(root, old, records, expected):
+def changes(root, old, records, expected, *, calls=(), returned=False):
     """Follow changed, observed operands through unchanged arithmetic instructions."""
     current = {node[0]: node for node in records}
     if (root not in old or root not in current or old[root][1] is None
@@ -229,6 +297,13 @@ def changes(root, old, records, expected):
         return [], "operand_unavailable"
     if (old[root][1], current[root][5]) != expected:
         return [], "value_mismatch"
+    if returned and (old[root][0] != current[root][4] or current[root][1] == "param"):
+        _, op, operator, _, definition, _ = current[root]
+        item = dict(id=root, op=op, path=[root],
+                    kind="definition_changed" if old[root][0] != definition else "value_changed")
+        if operator is not None:
+            item["operator"] = operator
+        return [(item, expected)], None
     if old[root][0] != current[root][4] or not current[root][3]:
         return [], "unsupported_operation"
     queue = deque([[root]])
@@ -255,7 +330,9 @@ def changes(root, old, records, expected):
             if previous == definition and inputs:
                 queue.append(route)
                 continue
-            if previous == definition and op != "param":
+            if op == "opaque" and key in calls:
+                op = "call"
+            if previous == definition and op not in ("param", "call"):
                 stop = "unsupported_operation"
                 continue
             item = dict(id=key, op=op, path=route,

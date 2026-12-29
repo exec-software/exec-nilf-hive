@@ -80,3 +80,9 @@ wrapper. Its two inputs are visible at the same call. Only parameter
 2 changes on the differing visit. Look for `path` equal to `[2, 4]`
 inside `operands`, then follow `upstream` to line 9 in the Ny loop.
 See [arithmetic tracing](../../README.md#trace-arithmetic-in-a-caller).
+
+Run `python3 forward.py --returns` to call `combine` twice in the
+wrapper. The first result supplies the accumulator and the second
+supplies its increment. Check call 4 in `step`, then return 4 in
+`combine`. The path `[2, 3]` follows the changed bias through the
+addition. See [completed calls](../../README.md#trace-a-completed-call).

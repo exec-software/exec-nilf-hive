@@ -93,8 +93,9 @@ def _confirmed_depth(event, depth):
     return type(event.get("caller_depth")) is int and event["caller_depth"] == depth
 
 
-def _confirmed_arithmetic(event, enabled):
-    return event.get("probe_arithmetic") is True if enabled else "probe_arithmetic" not in event
+def _confirmed_option(event, name, enabled):
+    """Optional probe modes are absent unless both peers opt in."""
+    return event.get(name) is True if enabled else name not in event
 
 
 def _valid_arithmetic(event):
@@ -149,8 +150,9 @@ class LiveSession:
     caller_depth=2..8 also collects outer sites in ancestors, nearest first.
     A chain ends at the first unverified location. Set probe_arithmetic=True
     at depth 2 or greater for fingerprinted intermediate graph operands.
-    state holds the migration receipt from the last
-    accepted code revision, when present.
+    With arithmetic enabled, set probe_returns=True to include evidence
+    from completed graph calls in those same callers. state holds the
+    migration receipt from the last accepted code revision, when present.
     probe_limit bounds upstream nodes and edges separately (1..128, default 8)
     for every graph probe, including probes selected on later runs.
     With profile=True, profile holds the last completed VM frame. Choose
@@ -165,7 +167,8 @@ class LiveSession:
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
                  probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False,
-                 probe_caller=False, caller_depth=1, probe_arithmetic=False, _buffered=False):
+                 probe_caller=False, caller_depth=1, probe_arithmetic=False, probe_returns=False,
+                 _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -219,6 +222,9 @@ class LiveSession:
         if type(probe_arithmetic) is not bool or (probe_arithmetic and caller_depth < 2):
             raise ValueError("probe_arithmetic must be a boolean and requires caller_depth above one")
         self._probe_arithmetic = probe_arithmetic
+        if type(probe_returns) is not bool or (probe_returns and not probe_arithmetic):
+            raise ValueError("probe_returns must be a boolean and requires probe_arithmetic=True")
+        self._probe_returns = probe_returns
         if origins is not None and not profile:
             raise ValueError("origins require profile=True or 'counts'")
         self._profiling = profile
@@ -253,6 +259,9 @@ class LiveSession:
         env.pop("NIL_HIVE_PROBE_CALLER", None)
         env.pop("NIL_HIVE_CALLER_DEPTH_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_ARITHMETIC", None)
+        env.pop("NIL_HIVE_PROBE_RETURNS", None)
+        if probe_returns:
+            env["NIL_HIVE_PROBE_RETURNS"] = "1"
         if probe_arithmetic:
             env["NIL_HIVE_PROBE_ARITHMETIC"] = "1"
         if probe_caller:
@@ -350,6 +359,11 @@ class LiveSession:
         return self._probe_arithmetic
 
     @property
+    def probe_returns(self):
+        """Whether to trace completed calls in intermediate graph calculations."""
+        return self._probe_returns
+
+    @property
     def probes(self):
         """The current run's retained hits in execution order."""
         return tuple(self._probes)
@@ -394,6 +408,8 @@ class LiveSession:
         kind = event["event"]
         if "caller_numbers" in event or ("_arithmetic" in event) != (kind == "probe" and self._probe_arithmetic):
             raise LiveError({"message": "unexpected or missing live arithmetic evidence"})
+        if "caller_returns" in event or ("_returns" in event) != (kind == "probe" and self._probe_returns):
+            raise LiveError({"message": "unexpected or missing live return evidence"})
         if self._probe_stream and kind in ("probe", "waiting"):
             if (not self.generation or self._at_boundary
                     or any(type(event.get(key)) is not int for key in ("pid", "generation", "run"))):
@@ -425,8 +441,10 @@ class LiveSession:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_caller"})
                 if not _confirmed_depth(event, self._caller_depth):
                     raise LiveError({"message": "live SDK host did not confirm the requested caller_depth"})
-                if not _confirmed_arithmetic(event, self._probe_arithmetic):
-                    raise LiveError({"message": "live SDK host did not confirm the requested probe_arithmetic"})
+                for name, enabled in (("probe_arithmetic", self._probe_arithmetic),
+                                      ("probe_returns", self._probe_returns)):
+                    if not _confirmed_option(event, name, enabled):
+                        raise LiveError({"message": f"live SDK host did not confirm the requested {name}"})
                 if event.get("stdout_limit") != self._stdout_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")
@@ -504,6 +522,10 @@ class LiveSession:
                 raise LiveError({"message": "invalid live probe caller chain or bindings"})
             if self._probe_arithmetic and not _valid_arithmetic(event):
                 raise LiveError({"message": "invalid live arithmetic evidence"})
+            if self._probe_returns:
+                from .returns import valid_event
+                if not valid_event(event):
+                    raise LiveError({"message": "invalid live return evidence"})
             limit = _rerun.MAX_PROBE_STREAM if self._probe_stream else self._probe_hits
             hit = event.get("hit", 1 if limit == 1 else None)
             if (self._at_boundary or type(hit) is not int or hit != self._probe_count + 1

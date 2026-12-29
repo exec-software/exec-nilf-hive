@@ -16,7 +16,21 @@ def added(total: "i64", bias: "i64", delta: "i64") -> "i64":
     return call("accumulator::advance", total + bias, delta)
 
 
-def main(arithmetic=False):
+@fn
+def combine(total: "i64", bias: "i64") -> "i64":
+    return total + bias
+
+
+@fn(name="step", public=True)
+def completed(total: "i64", bias: "i64", delta: "i64") -> "i64":
+    # Both results are live. The older one carries the changed input.
+    value = call("combine", total, bias)
+    amount = call("combine", delta, delta - delta)
+    return call("accumulator::advance", value, amount)
+
+
+def main(arithmetic=False, returns=False):
+    arithmetic = arithmetic or returns
     here = Path(__file__).resolve().parent
     host = (here / "loop.ny").read_bytes().replace(b"import accumulator", b"import relay")
     host = host.replace(b"accumulator::advance", b"relay::step")
@@ -24,10 +38,12 @@ def main(arithmetic=False):
         # Move the addition into the helper so the observed value alone
         # cannot distinguish a new total from a new bias.
         host = host.replace(b"total + bias, 1", b"total, bias, 1")
-    files = {"loop.ny": host, "relay.hvb": unit(module("relay"), link("accumulator"), added if arithmetic else step),
+    helpers = (combine, completed) if returns else (added if arithmetic else step,)
+    files = {"loop.ny": host, "relay.hvb": unit(module("relay"), link("accumulator"), *helpers),
              "accumulator.hvb": (here / "accumulator.hvb").read_bytes()}
     with LiveBuffer("loop.ny", files, profile="counts", probe_stream=True, stdout_limit=32,
-                    probe_caller=True, caller_depth=2, probe_arithmetic=arithmetic) as live:
+                    probe_caller=True, caller_depth=2, probe_arithmetic=arithmetic,
+                    probe_returns=returns) as live:
         first = live.wait()
         vm = live.vm
         mark = vm.checkpoint("total")
@@ -37,7 +53,13 @@ def main(arithmetic=False):
         change, = result["differences"]
         why = change["explanation"]
         origin, = why["origins"]
-        if arithmetic:
+        if returns:
+            returned = origin["returned"]
+            origin, = returned["operands"]
+            if (returned["site"] != dict(file="relay.hvb", function="combine", id=4)
+                    or origin["path"] != [2, 3] or origin["argument"]["after"] != 2):
+                raise RuntimeError("Expected the bias from the first completed call")
+        elif arithmetic:
             origin, = origin["operands"]
             if origin["path"] != [2, 4] or origin["kind"] != "value_changed":
                 raise RuntimeError("Expected only bias to change in the addition")
@@ -54,4 +76,5 @@ def main(arithmetic=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arithmetic", action="store_true", help="trace the bias through the addition in step")
-    main(parser.parse_args().arithmetic)
+    parser.add_argument("--returns", action="store_true", help="trace the bias through a completed combine call")
+    main(**vars(parser.parse_args()))
