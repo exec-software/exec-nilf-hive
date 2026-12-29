@@ -1556,6 +1556,29 @@ The explanation remains `partial` and keeps verified links. The
 [reference format](docs/adr/0030-forwarded-arguments.md) stores
 each distinct path once and uses two bytes per visit before Base64.
 
+### Trace arithmetic in a caller
+
+Run `python3 forward.py --arithmetic` in [samples/host](samples/host).
+The helper now adds a bias before it calls the accumulator. On the
+third visit of frame two, the addition at node 4 is unchanged. Its
+second operand changed. The report follows just that operand to
+`loop.ny:9`. The example restores the source and checks all 15 visits
+in the same VM.
+
+Add `--arithmetic` to both nested `--explain --caller-depth 2`
+commands, or use `probe_arithmetic=True` with the streaming caller
+options above. Save a fresh `nil.visits.v4` reference. Depth 2 measures
+the direct caller. Each extra level measures one more helper, up to
+depth 8. The outermost caller supplies a location.
+
+Read `operands` on an origin or upstream step. Each path runs from a
+changed parameter or edited definition to the calculated argument.
+A parameter can have its own `upstream` list. Missing observations,
+opaque operations, value mismatches and exhausted limits can leave a
+partial trace. This uses the original visits and needs no extra ticks.
+Keep references private. See [the decision](docs/adr/0031-arithmetic-operands.md)
+for supported operations, storage and limits.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including

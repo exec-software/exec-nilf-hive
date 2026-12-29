@@ -7,6 +7,7 @@ import hashlib
 import re
 import struct
 
+from . import arithmetic
 from .regression import MAX_REPORT_BYTES, _json
 from .session import MAX_CALLER_DEPTH, _valid_caller
 
@@ -183,9 +184,11 @@ def _argument(old, inputs, slot):
 class Callers:
     """One dictionary of call sites per revision and optionally one of observed paths."""
 
-    def __init__(self, reference, depth=1):
+    def __init__(self, reference, depth=1, *, calculations=False):
         self.reference = reference
         self.depth = depth
+        self.recording = arithmetic.Recording() if calculations and reference is None else None
+        self.replay = arithmetic.Replay(reference) if calculations and reference is not None else None
         self.table = []
         self.index = {}
         self.size = len(',"caller_table":[]')
@@ -198,9 +201,13 @@ class Callers:
         self.current = {}
         if expected is None:
             self.codes = bytearray()
+            if self.recording:
+                self.recording.start()
         else:
             column = "caller_paths" if self.depth > 1 else "caller_table"
             self.codes = decode_callers(expected, self.reference[column])
+            if self.replay:
+                self.replay.start(expected, self.codes)
 
     def _site(self, site, inputs):
         key = _site_key(site)
@@ -226,7 +233,7 @@ class Callers:
             raise ValueError("Caller inputs changed within one revision")
         return self.index[key]
 
-    def _path(self, event, direct):
+    def _path(self, event, direct, remaining):
         # Site IDs are local to each revision. A shared prefix or a recursive
         # activation need not duplicate the positional producer fingerprints.
         bindings = event.get("_ancestor_inputs", {})
@@ -234,6 +241,8 @@ class Callers:
                           for i, site in enumerate(event["ancestors"])))
         if self.reference is not None:
             return  # Replay compares resolved identities, never dictionary indices.
+        if self.recording:
+            self.recording.append(path[:-1], event["_arithmetic"], remaining - self.size)
         if path not in self.path_index:
             if len(self.paths) >= _MAX_PATHS:
                 raise ValueError("More than 65535 distinct visit caller paths")
@@ -244,43 +253,79 @@ class Callers:
             self.path_index[path] = len(self.paths)
         return self.path_index[path]
 
-    def observe(self, event):
+    def observe(self, event, remaining=MAX_REPORT_BYTES):
         site = event["caller"]
         code = 0
         if site is not None:
             code = self._site(site, event.get("_caller_inputs"))
             if self.depth > 1:
-                code = self._path(event, code)
+                code = self._path(event, code, remaining)
         if self.reference is None:
             self.codes.extend(_CODE.pack(code))
 
     def encoded(self):
         return base64.b64encode(self.codes).decode("ascii")
 
-    def _follow(self, origin, argument, event, path):
-        """Only the same implicit parameter in both revisions proves forwarding."""
-        for i in range(self.depth):
-            if argument["op"] != "param" or argument["kind"] != "same_source":
-                return None
+    def _follow(self, origin, argument, event, path, *, level=0, pair=None):
+        """Continue a common parameter, or branch at measured arithmetic operands."""
+        target = origin
+        for i in range(level, self.depth):
+            if argument["kind"] != "same_source":
+                return
+            computed = argument["op"] != "param"
+            if computed:
+                if not self.replay:
+                    return
+                if not arithmetic.supported(argument["op"], argument.get("operator")):
+                    target["stop"] = "unsupported_operation"
+                    self.partial = True
+                    return
             if i + 1 == self.depth:
-                return "depth_limit"
+                origin["stop"] = "depth_limit"
+                self.partial = True
+                return
             if i >= len(event["ancestors"]) or i + 1 >= len(path):
-                return "caller_unavailable"
+                origin["stop"] = "caller_unavailable"
+                self.partial = True
+                return
+            if computed:
+                branches, stop = arithmetic.changes(argument["after"], self.previous[i],
+                                                    event["_arithmetic"][i], pair)
+                if stop:
+                    target["stop"] = stop
+                    self.partial = True
+                for operand, values in branches:
+                    # An operand shared by several expressions can reappear
+                    # at each level. Bound the entire expanded explanation.
+                    if self.budget == 0:
+                        target["stop"] = "trace_limit"
+                        self.partial = True
+                        return
+                    self.budget -= 1
+                    target.setdefault("operands", []).append(operand)
+                    if operand["op"] == "param" and operand["kind"] == "value_changed":
+                        self._follow(operand, dict(kind="same_source", op="param", after=operand["id"]),
+                                     event, path, level=i, pair=values)
+                return
             site = event["ancestors"][i]
             old = self.reference["caller_table"][path[i + 1] - 1]
             if site != old["site"]:
-                return "caller_changed"
-            step = dict(caller=site)
-            origin.setdefault("upstream", []).append(step)
+                origin["stop"] = "caller_changed"
+                self.partial = True
+                return
+            target = dict(caller=site)
+            origin.setdefault("upstream", []).append(target)
             if "line" in site:
-                return None  # A Ny or Matrix location cannot establish a graph slot.
+                return  # A Ny or Matrix location cannot establish a graph slot.
             inputs = self.current[_site_key(site)]
             argument = _argument(old, inputs, argument["after"] - 1)
             if argument is None:
-                return "argument_unavailable"
-            step["argument"] = argument
+                origin["stop"] = "argument_unavailable"
+                self.partial = True
+                return
+            target["argument"] = argument
 
-    def explain(self, event, changed):
+    def explain(self, event, changed, pairs=None):
         site = event["caller"]
         code, = _CODE.unpack_from(self.codes, (event["hit"] - 1) * _CODE.size)
         path = self.reference["caller_paths"][code - 1] if code and self.depth > 1 else [code]
@@ -295,6 +340,10 @@ class Callers:
             status = "caller_changed"
         elif "id" in site:
             inputs = self.current[_site_key(site)]
+            self.partial = False
+            if self.replay:
+                self.previous = self.replay.read(event["hit"], path)
+                self.budget = 128
             for origin in origins:
                 if origin["op"] != "param":
                     continue
@@ -304,8 +353,8 @@ class Callers:
                     continue
                 origin["argument"] = argument
                 if self.depth > 1:
-                    stop = self._follow(origin, argument, event, path)
-                    if stop:
-                        origin["stop"] = stop
-                        status = "partial"
+                    pair = pairs.get(str(origin["id"])) if self.replay else None
+                    self._follow(origin, argument, event, path, pair=pair)
+            if self.partial:
+                status = "partial"
         return dict(status=status, caller=site, origins=origins)
