@@ -557,7 +557,7 @@ def by_function(report, *, before=None, sort=None, limit=10):
 
 
 def _save(path, report):
-    # No program output, source payloads or invocation arguments are included.
+    # Regression records can contain visible values and guest output.
     data = json.dumps(report, separators=(",", ":"), allow_nan=False).encode() + b"\n"
     if len(data) > _MAX_REPORT:
         raise ValueError("profile exceeds 64 MiB")
@@ -575,8 +575,17 @@ class _Parser(argparse.ArgumentParser):
 
 
 def main(argv=None, *, profiler=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--regress"]:
+        from .regress import main as regress
+        # Use the SDK belonging to the invoked binary for an installed package.
+        sdk = Path(profiler).resolve().parent if profiler else None
+        if sdk and not (sdk / "hive.zip").is_file():
+            sdk = None
+        return regress(argv[1:], sdk=sdk, prog="nilprofile --regress")
     parser = _Parser(prog="nilprofile", description=__doc__, allow_abbrev=False,
-                     epilog="Pass program arguments after --. Runs trusted programs with normal file effects.")
+                     epilog="For live graph regression run nilprofile --regress --help. "
+                            "Pass program arguments after --. Runs trusted programs with normal file effects.")
     parser.add_argument("entry", type=Path, nargs="?", help="Hivemind, Ny or Matrix source")
     parser.add_argument("-I", dest="includes", action="append", default=[], help="add import directory")
     parser.add_argument("--save", type=Path, help="save all sites (only totals with --summary) to a new file")
@@ -595,7 +604,6 @@ def main(argv=None, *, profiler=None):
                         help="sum an additive metric by graph file and function, showing other work separately")
     parser.add_argument("--function", help="only rank nodes of this graph function")
     parser.add_argument("--timeout", type=float, help="seconds per compile or run (default 180)")
-    argv = list(sys.argv[1:] if argv is None else argv)
     cut = argv.index("--") if "--" in argv else len(argv)
     parser.private_errors = "--summary" in argv[:cut]
     opts = parser.parse_args(argv[:cut])

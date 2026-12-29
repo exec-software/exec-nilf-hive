@@ -24,6 +24,8 @@ object
       item is "origins.py"
       item is "profile.py"
       item is "recover.py"
+      item is "regress.py"
+      item is "regression.py"
       item is "samples"
       item is "session.py"
       item is "stream.py"

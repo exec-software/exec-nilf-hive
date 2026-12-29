@@ -539,6 +539,10 @@ def _watch(project, emit, argv, cancelled, requests):
                         if kind == "ready":
                             if requests.peer is not None:
                                 event["probe_limit"] = project.args.probe_limit
+                                if project.args.profile:
+                                    # Djinn resolves the entry on the host. The SDK needs
+                                    # its directory to rebind relative profile locations.
+                                    event["_profile_root"] = str(project.entry.parent)
                             if project.args.profile and event.get("live_profile") is not True:
                                 raise ValueError("interpreter does not support live profiling")
                             if project.args.profile == "counts" and event.get("live_timing") is not False:
@@ -727,10 +731,10 @@ def main(argv=None):
             def emit(event):
                 line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
                 if output and event["event"] not in ("state_snapshot", "ui_result", "ui_rejected", "profile_rows"):
-                    # Output bytes belong only to the private SDK peer.
+                    # Internal fields belong only to the private SDK peer.
                     public = line
-                    if "_stdout_hex" in event:
-                        summary = {k: v for k, v in event.items() if k != "_stdout_hex"}
+                    if "_stdout_hex" in event or "_profile_root" in event:
+                        summary = {k: v for k, v in event.items() if not k.startswith("_")}
                         public = json.dumps(summary, ensure_ascii=True, separators=(",", ":"))
                     print(public, file=output, flush=True)
                 if peer is None:

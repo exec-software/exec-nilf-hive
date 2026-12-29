@@ -1244,6 +1244,67 @@ Values include only visible producers.
 The command-line host retains its existing `--limit` behavior for both
 graph probes and the printed profile ranking.
 
+### Compare graph probes
+
+To check a compiler or VM change, run the same workload with two
+SDKs. In [samples/host](samples/host), the Ny caller warms up to six.
+The checker restores `total` to six before each replay. The graph
+returns 12 at the end of every replay.
+
+```sh
+work="$(mktemp -d)"
+"$NIL_SDK/nilprofile" --regress main.ny --state total --save "$work/before.json"
+# Set NIL_SDK to the build under test.
+"$NIL_SDK/nilprofile" --regress main.ny --state total --against "$work/before.json"
+```
+
+The summary counts four probes and eleven visible values. A match adds
+`"matched":true`. A difference exits with status 1 and names the field
+and site when available. A usage error exits with status 2.
+`--save` writes a new private file. `--details` prints the same detailed
+report to stdout. Both include guest output, graph data and debugger
+values. Keep them out of shared logs. The default summary omits them.
+
+Use a Ny, Matrix or Hivemind entry that executes Hivemind graph nodes.
+For a Djinn project, replace the entry with `--project DIR`. Pass
+guest arguments after `--`. Repeat `--state NAME` for each mutable
+scalar to reset, or omit it for stateless runs. To focus on one graph
+function, use the same `--function NAME` on both commands. File digests
+and total instruction counts still cover entire files and runs respectively.
+With `hive.zip` on `PYTHONPATH`, `python3 -m hive.regress` accepts
+the same options as `nilprofile --regress`.
+
+For a parked session, reuse the same checkpoint across live edits.
+[check_inputs.py](samples/host/check_inputs.py) changes two arguments
+while preserving the printed answer. The first difference is
+`accumulator.hvb/advance/4`. Restoring the caller matches again.
+
+```python
+from hive import LiveSession, capture_probes, compare_probes
+
+with LiveSession("main.ny", profile="counts", stdout_limit=65536, probe_limit=32) as vm:
+    vm.wait()
+    mark = vm.checkpoint("total")
+    before = capture_probes(vm, mark)
+    compare_probes(capture_probes(vm, mark), before)
+```
+
+Each capture runs once to discover executed nodes, then once per
+selected site, sampling its first hit. Budget for all those runs.
+Only checkpointed globals reset. Other state advances, external
+effects repeat and the last probe stays selected. Use deterministic
+test inputs. The checker rejects inconsistent execution counts within
+one capture. Across builds it compares graph identity, locations,
+typed debugger observations, stdout and exit code. Instruction costs,
+run numbers, generations, timings and VM addresses may change.
+
+The CLI accepts up to 128 executed sites by default (`--max-sites`,
+maximum 16384), 32 nodes and 32 edges per stop (`--probe-limit`,
+maximum 128), 64 KiB of output and 64 MiB per report. Incomplete
+profiles, clipped output, clipped slices and clipped locals fail.
+An untaken branch can legitimately have no value. Use `--require-all`
+when every upstream input should be visible.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including
