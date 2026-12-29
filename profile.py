@@ -50,13 +50,14 @@ def _sdk_tools(profiler):
 class _Sources:
     """Use one graph index per file. Never serialize program values."""
 
-    def __init__(self, entry, assembler, stdlib, started, *, digests=None):
+    def __init__(self, entry, assembler, stdlib, started, *, digests=None, keep_graphs=False):
         self.root = entry.parent
         self.assembler, self.started = assembler, started
         self.stdlib = stdlib.resolve() if stdlib else None
         self.cache = {}
         self.digests = digests
         self.graph_digests = {}
+        self.graphs = {} if keep_graphs else None
         self.unresolved = []
 
     def _load(self, file):
@@ -112,6 +113,8 @@ class _Sources:
                     digest = self.digests[path]
                     if self.graph_digests.setdefault(name, digest) != digest:
                         self.graph_digests[name] = None
+                    if self.graphs is not None:
+                        self.graphs[file] = graph
             except (KeyError, OSError, ValueError, subprocess.TimeoutExpired):
                 self.unresolved.append(name)
                 nodes.clear()
