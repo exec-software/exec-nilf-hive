@@ -343,6 +343,8 @@ class FrameWindow:
     of maps per filename to cover several generated revisions.
     Use paired=True to compare the same run numbers across a reload and
     rank work added and saved per group before averaging can cancel it.
+    Each window includes its own ranked hotspots. Their totals plus
+    remainder (unlisted groups) and unattributed equal the exact total.
     Use end_run=N to end each selected window at a retained run, inclusive.
     Set frames=1 to inspect that run alone without advancing the VM.
     The caller is responsible for replaying equivalent inputs.
@@ -557,7 +559,6 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         if type(budget_ms) not in (float, int) or not 0.000001 <= budget_ms <= 1e12:
             raise ValueError("budget_ms must be finite and at least one nanosecond")
         budget = round(budget_ms * 1_000_000)
-    info, costs, late = _aggregate(current, generation, metric, group, budget)
 
     def identity(key):
         if group in ("origin", "helper"):
@@ -568,14 +569,25 @@ def _report(pid, generation, current, previous, *, frames=120, group="function",
         keys = sorted(totals, key=lambda k: (-totals[k], k))[:limit]
         return [{**identity(k), "total": totals[k], "mean": totals[k] / n} for k in keys]
 
-    result = {"schema": "nil.frame-window.v1", "pid": pid, **info, "group": group,
-              "metric": metric, "hotspots": rank(costs, info["frames"]),
-              "groups": len(costs), "truncated": len(costs) > limit}
-    if budget is not None:
-        result.update(budget_ns=budget, missed_hotspots=rank(late, info["missed"]),
-                      missed_groups=len(late))
+    def window(samples, version):
+        info, costs, late = _aggregate(samples, version, metric, group, budget)
+        hotspots = rank(costs, info["frames"])
+        # Derive the residual in integer space, never from the rounded mean.
+        total = sum(sample.totals[metric] for sample in samples)
+        info.update(total=total, hotspots=hotspots, groups=len(costs), truncated=len(costs) > limit,
+                    remainder=total - info["unattributed"] - sum(row["total"] for row in hotspots))
+        if budget is not None:
+            missed = rank(late, info["missed"])
+            assigned = sum(late.values())
+            info.update(budget_ns=budget, missed_hotspots=missed, missed_groups=len(late),
+                        missed_total=assigned + info["missed_unattributed"],
+                        missed_remainder=assigned - sum(row["total"] for row in missed))
+        return info, costs
+
+    info, costs = window(current, generation)
+    result = {"schema": "nil.frame-window.v1", "pid": pid, **info, "group": group, "metric": metric}
     if compare and previous:
-        before, prior, _ = _aggregate(previous, generation - 1, metric, group, budget)
+        before, prior = window(previous, generation - 1)
         if before["metrics"].keys() != info["metrics"].keys():
             raise ValueError("incompatible measurement modes across revisions")
         if paired:

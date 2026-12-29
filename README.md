@@ -945,6 +945,22 @@ Ny and Matrix sources by path. The default limit is 10 groups, up to 128.
 Missed hotspots rank work during runs strictly over budget. They show
 where work happened, without assigning cause.
 
+Both the active window and `previous` include their own rankings, even
+when no cost changed. `total` is the exact sum for the selected metric.
+`remainder` counts groups below the ranking limit. `unattributed` is
+work outside the grouping, such as VM instructions without a source.
+With a budget, `missed_total` and `missed_remainder` refer only to late
+runs. For example, after measuring matching runs on either side of an edit:
+
+```python
+report = vm.profile_frames(group="file", sort="instructions", paired=True,
+                           frames=1, end_run=2, limit=3)
+for view in (report["previous"], report):
+    shown = sum(row["total"] for row in view["hotspots"])
+    assert shown + view["remainder"] + view["unattributed"] == view["total"]
+    print(view["generation"], view["total"], view["hotspots"])
+```
+
 Use `vm.profile(frames=120, group="target")` to rank measured calls by
 file, caller function and target spelling. For a call that moves to a
 different node in the next generation, `changes` still reports the
