@@ -24,7 +24,7 @@ _current = ContextVar("hive_graph", default=None)
 def current():
     graph = _current.get()
     if graph is None:
-        raise RuntimeError("graph operations require an active @fn body")
+        raise RuntimeError("graph operations require an active @fn body or scratchpad")
     return graph
 
 
@@ -333,24 +333,77 @@ def _trace(body, symbol, args, annotation, public, annotations, proofs, generics
     token = _current.set(g)
     try:
         value = body(*(ref(x) if x.cell else x for x in g.args))
-        result = _type(annotation)
-        # ret() writes a graph terminator and returns Python None. Count those
-        # returns across nested arms as well as a final Python result.
-        has_value = value is not None or g._returns_value
-        if annotation is Parameter.empty and not has_value:
-            result = "void"
-        if g._done and value is not None:
-            raise ValueError("result after graph terminator")
-        missing = value is None and not (g._done or g._exits)
-        if (result == "void" and has_value) or (result != "void" and (g._returns_void or missing)):
-            raise TypeError(f"{symbol}: return value does not match {result}")
-        g.result = None if result == "void" else result
-        # Preserve the existing trailing ret() and graph IDs for void functions.
-        if not g._done and (value is not None or result == "void"):
-            g.ret(value)
-        return Function(symbol, g.result, decorate(g, *annotations))
+        return _finish(g, symbol, annotation, value, annotations)
     finally:
         _current.reset(token)
+
+
+def _finish(g, symbol, annotation, value, annotations):
+    result = _type(annotation)
+    # ret() writes a graph terminator and returns Python None. Count those
+    # returns across nested arms as well as a final Python result.
+    has_value = value is not None or g._returns_value
+    if annotation is Parameter.empty and not has_value:
+        result = "void"
+    if g._done and value is not None:
+        raise ValueError("result after graph terminator")
+    missing = value is None and not (g._done or g._exits)
+    if (result == "void" and has_value) or (result != "void" and (g._returns_void or missing)):
+        raise TypeError(f"{symbol}: return value does not match {result}")
+    g.result = None if result == "void" else result
+    # Preserve the existing trailing ret() and graph IDs for void functions.
+    if not g._done and (value is not None or result == "void"):
+        g.ret(value)
+    return Function(symbol, g.result, decorate(g, *annotations))
+
+
+class scratchpad:
+    """Trace a statement sequence into a complete unit with a zero-argument i32 main.
+
+    Pass imports, state and helpers as for unit(). A successful with block
+    seals the source for bytes(pad). A failed block can be retried from scratch.
+    """
+
+    __slots__ = ("_declarations", "_share_literals", "_graph", "_token", "_data")
+
+    def __init__(self, *declarations, share_literals=False):
+        if type(share_literals) is not bool:
+            raise TypeError("share_literals must be a boolean")
+        if any(isinstance(d, _Callable) and d.name in ("main", b"main") for d in declarations):
+            raise ValueError("scratchpad already supplies main")
+        self._declarations = declarations
+        self._share_literals = share_literals
+        self._graph = self._token = self._data = None
+
+    def __enter__(self):
+        if self._token is not None or self._data is not None:
+            raise RuntimeError("scratchpad is already active or complete")
+        self._graph = Graph("main", result="i32", share_literals=self._share_literals)
+        self._token = _current.set(self._graph)
+        return self
+
+    def _trace(self):
+        # The same origin boundary as @fn keeps the implicit return unmapped.
+        graph = self._graph
+        value = None if graph._done or graph._exits else 0
+        return _finish(graph, "main", "i32", value, ())
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if exc_type is None:
+                # Resolve deferred helpers first. A failed dependency must not
+                # register a partial main with the active origin collector.
+                prefix = unit(*self._declarations)
+                self._data = prefix + bytes(self._trace())
+                self._declarations = ()
+        finally:
+            _current.reset(self._token)
+            self._graph = self._token = None
+
+    def __bytes__(self):
+        if self._data is None:
+            raise RuntimeError("scratchpad has no completed source")
+        return self._data
 
 
 def test(description, *, kind="unit"):
