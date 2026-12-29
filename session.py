@@ -49,13 +49,15 @@ class LiveSession:
     With profile=True, profile holds the last completed VM frame. Choose
     profile="counts" to skip per-instruction clock reads. Supply origins
     keyed by profile filename to query generator lines. A rejected
-    edit or state inspection leaves it intact. Use a context manager or
-    explicitly call close().
+    edit or state inspection leaves it intact. Set stdout_limit to 1..65536
+    to receive a bounded byte prefix, total size and truncation flag on
+    each waiting event. Use a context manager or explicitly call close().
     """
 
     def __init__(self, entry=None, *, project=None, djinn=None, sdk=None, source=None,
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
-                 origins=None, cwd=None, stdin=None, stdout=None, stderr=None, _buffered=False):
+                 origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
+                 _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -74,6 +76,15 @@ class LiveSession:
             raise TypeError("args and includes require sequences of arguments")
         if subprocess.PIPE in (stdin, stdout, stderr):
             raise ValueError("pass a file, inherited stream or DEVNULL, not an undrained pipe")
+        if stdout_limit is not None:
+            if type(stdout_limit) is not int or not 1 <= stdout_limit <= _rerun.MAX_STDOUT:
+                raise ValueError(f"stdout_limit must be an integer from 1 to {_rerun.MAX_STDOUT}")
+            if stdout is not None:
+                raise ValueError("choose stdout or stdout_limit")
+            # Only the interpreter's pipe belongs to a frame. Suppress any
+            # launcher chatter, including output from an older SDK host.
+            stdout = subprocess.DEVNULL
+        self._stdout_limit = stdout_limit
 
         if type(profile) is not bool and not (type(profile) is str and profile == "counts"):
             raise TypeError("profile must be a boolean or 'counts'")
@@ -100,6 +111,9 @@ class LiveSession:
         # Djinn already transports the environment to its isolated SDK host.
         # Consume this flag there so it cannot become an application argument.
         env.pop("NIL_HIVE_PROFILE", None)
+        env.pop("NIL_HIVE_STDOUT_LIMIT", None)
+        if stdout_limit is not None:
+            env["NIL_HIVE_STDOUT_LIMIT"] = str(stdout_limit)
         if profile:
             env["NIL_HIVE_PROFILE"] = "counts" if profile == "counts" else "1"
         if project is None:
@@ -183,6 +197,8 @@ class LiveSession:
                 raise LiveError({"message": "invalid initial run for this revision"})
             self.run = 1
             if kind == "ready":
+                if event.get("stdout_limit") != self._stdout_limit:
+                    raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")
             self._at_boundary = False
             self.probe = None
@@ -206,6 +222,18 @@ class LiveSession:
             self._profile_rows.extend(event["sites"])
             return event
         if kind == "waiting":
+            if self._stdout_limit is not None:
+                size, data = event.get("stdout_bytes"), event.pop("_stdout_hex", None)
+                if (type(size) is not int or size < 0 or not isinstance(data, str) or
+                        len(data) != 2 * min(size, self._stdout_limit)):
+                    raise LiveError({"message": "incomplete live stdout receipt"})
+                try:
+                    event["stdout"] = bytes.fromhex(data)
+                except ValueError as error:
+                    raise LiveError({"message": "invalid live stdout bytes"}) from error
+                if 2 * len(event["stdout"]) != len(data):
+                    raise LiveError({"message": "invalid live stdout length"})
+                event["stdout_truncated"] = size > self._stdout_limit
             if self._profiling:
                 header = event.get("profile") or {}
                 timed = self._profiling != "counts"

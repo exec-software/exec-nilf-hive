@@ -111,9 +111,9 @@ initial value 20. A new process starts from that value.
 ```python
 from hive import LiveBuffer
 
-with LiveBuffer("demo.hvb", {"demo.hvb": pad}, sdk=sdk) as live:
-    live.wait()
-    live.vm.rerun()
+with LiveBuffer("demo.hvb", {"demo.hvb": pad}, sdk=sdk, stdout_limit=64) as live:
+    assert live.wait()["stdout"] == b"42\n"
+    assert live.vm.rerun()["stdout"] == b"43\n"
     live.freeze(Path("saved-demo"))
 ```
 
@@ -1182,6 +1182,43 @@ with LiveSession(project=".", source="code/terrain/trail.hvb",
     vm.rerun(source="code/terrain/erosion.matrix", line=17)
     print(vm.run, vm.probe["locals"])
 ```
+
+### Read output at a live boundary
+
+Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including
+sessions started through Djinn. Choose 1 to 65,536 bytes. The watcher
+drains the interpreter as it runs and retains the first N bytes since
+the previous completed boundary. Keep the default for inherited stdout,
+or pass `stdout=` for an existing file or stream. Stderr is independent.
+
+```python
+from hive import LiveBuffer
+
+name = "counter.matrix"
+code = "variable n is 40\nset n to n plus 1\nsay n\n"
+with LiveBuffer(name, {name: code}, stdout_limit=64) as live:
+    first = live.wait()
+    assert first["stdout"] == b"41\n"
+    second = live.vm.rerun()
+    assert not second["stdout_truncated"]
+    assert second["stdout_bytes"] == 3
+    assert int(second["stdout"]) == 42
+```
+
+Only completed `waiting` events carry captured output. The same fields
+come back from `push`, `restore` and `rerun`. `stdout` is raw bytes and can
+end inside a character or line. `stdout_bytes` counts everything written,
+including the discarded suffix. Check `stdout_truncated` before parsing.
+A silent run returns `b""`. A rejected edit, inspection or repeated read
+of the same boundary does not consume another run's bytes.
+
+When an edit interrupts an active program before it reaches a boundary,
+`stdout_from` gives the starting `generation` and `run`. The output can
+span both revisions. To measure each edit separately, wait for the
+previous run before publishing the next. Startup output belongs to the
+first completed interval. Shutdown without another boundary has no
+output receipt. Raw output stays out of event logs and source journals.
+Keep both the client and watcher on a matching SDK.
 
 ### Code generations and reruns
 

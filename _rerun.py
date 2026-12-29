@@ -13,6 +13,7 @@ import struct
 from typing import NamedTuple
 
 KEEP = object()
+MAX_STDOUT = 65536
 _UNSET = 0xffffffff
 _HEADER = struct.Struct("!4s6I")
 _LIMIT = 65536
