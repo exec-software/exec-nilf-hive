@@ -28,6 +28,11 @@ identifies the first changed stop. Restoring the caller matches the
 original report in the third generation. All edits stay in a live buffer.
 See [the regression commands](../../README.md#compare-graph-probes).
 
+[loop.ny](loop.ny) calls the same function five times per run. Follow
+the [trace example](../../README.md#follow-a-loop-across-frames) to
+catch a changed argument on the third call of the second measured
+frame. The printed totals stay the same.
+
 For a manual edit, run in a disposable copy of this folder with the SDK environment set.
 The checked-in binary is the input. `author.py` regenerates the original.
 

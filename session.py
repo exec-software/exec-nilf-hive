@@ -65,7 +65,10 @@ class LiveSession:
     """Launch directly with entry=... or through Djinn with project=....
 
     read(0) is nonblocking. wait() consumes events through the next completed
-    frame. The latest probe belongs to the current run. state holds the
+    frame. probe holds the first hit and probes holds the ordered hits
+    retained for this run. Set probe_hits (1..128, default 1) to collect
+    repeated visits to the first matching instruction. With probe_hits > 1,
+    the waiting event reports the total probe_count. state holds the
     migration receipt from the last accepted code revision, when present.
     probe_limit bounds upstream nodes and edges separately (1..128, default 8)
     for every graph probe, including probes selected on later runs.
@@ -80,7 +83,7 @@ class LiveSession:
     def __init__(self, entry=None, *, project=None, djinn=None, sdk=None, source=None,
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
-                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, _buffered=False):
+                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -98,6 +101,10 @@ class LiveSession:
         if type(probe_limit) is not int or not 1 <= probe_limit <= _rerun.MAX_PROBE_LIMIT:
             raise ValueError(f"probe_limit must be an integer from 1 to {_rerun.MAX_PROBE_LIMIT}")
         self._probe_limit = probe_limit
+        if type(probe_hits) is not int or not 1 <= probe_hits <= _rerun.MAX_PROBE_HITS:
+            raise ValueError(f"probe_hits must be an integer from 1 to {_rerun.MAX_PROBE_HITS}")
+        self._probe_hits = probe_hits
+        self._probes = []
         if isinstance(args, (str, bytes)) or isinstance(includes, (str, bytes)):
             raise TypeError("args and includes require sequences of arguments")
         if subprocess.PIPE in (stdin, stdout, stderr):
@@ -130,6 +137,7 @@ class LiveSession:
         self._pending = self._cooperative = None
         self._buffer = bytearray()
         self._closed = self._eof = self._stopping = False
+        self._invalid_stream = False
         self._revision = {}
         root = Path(sdk or _sdk_root()).resolve()
         self._via_djinn = project is not None
@@ -142,6 +150,9 @@ class LiveSession:
         env.pop("NIL_HIVE_PROFILE", None)
         env.pop("NIL_HIVE_STDOUT_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_LIMIT", None)
+        env.pop("NIL_HIVE_PROBE_HITS_LIMIT", None)
+        if probe_hits > 1:
+            env["NIL_HIVE_PROBE_HITS_LIMIT"] = str(probe_hits)
         if probe_limit != _rerun.DEFAULT_PROBE_LIMIT:
             env["NIL_HIVE_PROBE_LIMIT"] = str(probe_limit)
         if stdout_limit is not None:
@@ -204,6 +215,16 @@ class LiveSession:
         return self._closed or self._eof or self.status is not None
 
     @property
+    def probe_hits(self):
+        """Maximum number of probe events retained per run."""
+        return self._probe_hits
+
+    @property
+    def probes(self):
+        """The current run's retained hits in execution order."""
+        return tuple(self._probes)
+
+    @property
     def ui(self):
         from .ui import Controls
         return Controls(self)
@@ -234,11 +255,15 @@ class LiveSession:
                 limit = event.get("probe_limit", _rerun.DEFAULT_PROBE_LIMIT)
                 if type(limit) is not int or limit != self._probe_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_limit"})
+                hits = event.get("probe_hits", 1)
+                if type(hits) is not int or hits != self._probe_hits:
+                    raise LiveError({"message": "live SDK host did not confirm the requested probe_hits"})
                 if event.get("stdout_limit") != self._stdout_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")
             self._at_boundary = False
             self.probe = None
+            self._probes.clear()
             self._revision = dict(event.get("digests", {}))
             self.state = event.get("state")
         elif event.get("generation", self.generation) != self.generation:
@@ -250,6 +275,7 @@ class LiveSession:
             self._pending = None
             self._at_boundary = False
             self.probe = None
+            self._probes.clear()
         elif event.get("run", self.run) != self.run:
             raise LiveError({"message": "stale live run"})
         if kind == "profile_rows":
@@ -259,6 +285,11 @@ class LiveSession:
             self._profile_rows.extend(event["sites"])
             return event
         if kind == "waiting":
+            if self._probe_hits > 1:
+                count = event.get("probe_count")
+                if (type(count) is not int or not 0 <= count < 1 << 63
+                        or len(self._probes) != min(count, self._probe_hits)):
+                    raise LiveError({"message": "incomplete live probe sequence"})
             if self._stdout_limit is not None:
                 size, data = event.get("stdout_bytes"), event.pop("_stdout_hex", None)
                 if (type(size) is not int or size < 0 or not isinstance(data, str) or
@@ -292,7 +323,15 @@ class LiveSession:
                     elif slot["type"] == "f64":
                         slot["value"] = float(slot["value"])
         elif kind == "probe":
-            self.probe = event
+            hit = event.get("hit", 1 if self._probe_hits == 1 else None)
+            if (self._at_boundary or type(hit) is not int or hit != len(self._probes) + 1
+                    or hit > self._probe_hits):
+                raise LiveError({"message": "unexpected live probe hit"})
+            if not self._probes:
+                self.probe = event
+            elif any(self._probes[0].get(key) != event.get(key) for key in ("source", "line", "pc")):
+                raise LiveError({"message": "live probe location changed during a run"})
+            self._probes.append(event)
         if kind == "stopped":
             self.status = event["status"]
         self.last = event
@@ -310,7 +349,17 @@ class LiveSession:
             if end >= 0:
                 line = self._buffer[:end]
                 del self._buffer[:end + 1]
-                event = self._record(json.loads(line))
+                if self._invalid_stream:
+                    continue
+                try:
+                    event = self._record(json.loads(line))
+                except LiveError:
+                    # Drain pending events on close without parsing them.
+                    # An older host can already have sent a probe after a
+                    # missing receipt. Preserve the original protocol error.
+                    self._invalid_stream = True
+                    self.stop()
+                    raise
                 if event["event"] == "profile_rows":
                     continue
                 return event
