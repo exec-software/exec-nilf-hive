@@ -10,6 +10,7 @@ supply new arguments or move a probe in the already loaded program.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import socket
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 
 from . import _rerun
 from .editor import Source, _sdk_root
@@ -29,6 +31,25 @@ sys.path.insert(0,sys.argv.pop(1))
 runpy.run_module('hive.live',run_name='__main__',alter_sys=True)
 """
 _MAX_EVENT = 1024 * 1024
+
+
+@dataclass(frozen=True, eq=False)
+class LiveCheckpoint:
+    """Selected mutable globals at one completed boundary, local to one session."""
+
+    pid: int
+    generation: int
+    run: int
+    _values: MappingProxyType = field(repr=False)
+    _owner: object = field(repr=False)
+
+    @property
+    def names(self):
+        return tuple(self._values)
+
+    def __getitem__(self, name):
+        """Look up a saved value without another request to the VM."""
+        return self._values[name]
 
 
 class LiveError(RuntimeError):
@@ -97,6 +118,7 @@ class LiveSession:
             from .frames import FrameWindow
             self._history = FrameWindow(origins=origins)
         self.pid = self.probe = self.status = self.last = self.state = None
+        self._checkpoint_owner = object()
         self.generation = self.run = 0
         self._at_boundary = False
         self._pending = self._cooperative = None
@@ -333,6 +355,35 @@ class LiveSession:
         """Return selected slots with type, mutability and value. Text is bytes."""
         self.request_inspect_state(*names)
         return self.wait("state_snapshot", timeout=timeout)["slots"]
+
+    def checkpoint(self, *names, timeout=120):
+        """Remember inputs for the next run without advancing the program."""
+        slots = self.inspect_state(*names, timeout=timeout)
+        updates = {}
+        for name in names:
+            if not slots[name]["mutable"]:
+                raise ValueError(f"cannot checkpoint immutable global {name!r}")
+            updates[name] = slots[name]["value"]
+        # A read budgets text alone. A replay must also fit names and framing.
+        _rerun.encode_updates(updates)
+        return LiveCheckpoint(self.pid, self.generation, self.run,
+                              MappingProxyType(updates), self._checkpoint_owner)
+
+    def replay(self, checkpoint, *, args=None, source=None, probe=_rerun.KEEP, line=None,
+               timeout=120):
+        """Apply captured globals together and execute one run of the current code.
+
+        Other globals, suspended locals, arguments and probe remain live.
+        Pass args or a probe change as for rerun(). Effects are not undone.
+        """
+        if not isinstance(checkpoint, LiveCheckpoint):
+            raise TypeError("replay requires a LiveCheckpoint")
+        if checkpoint._owner is not self._checkpoint_owner:
+            raise ValueError("checkpoint belongs to another live session")
+        # Accepted migrations preserve each existing slot's name, type and
+        # mutability. The ordinary rerun checks the current boundary atomically.
+        return self.rerun(updates=checkpoint._values, args=args, source=source,
+                          probe=probe, line=line, timeout=timeout)
 
     def request_rerun(self, *, args=None, source=None, probe=_rerun.KEEP, line=None, updates=None):
         """Schedule one run at the last observed boundary without rebuilding.

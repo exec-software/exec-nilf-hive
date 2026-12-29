@@ -1532,6 +1532,42 @@ can change the values again. The asynchronous equivalents are
 `request_inspect_state(*names)` and `request_rerun(updates=...)`. Wait for
 `state_snapshot` or `rerun` respectively. Only one request can be outstanding.
 
+### Replay selected inputs after an edit
+
+When each run advances a cursor, save the cursor **before** measuring
+the next run. A source push also runs the guest. Replay restores the
+saved inputs together and executes the current code once.
+
+```python
+from hive import LiveBuffer
+
+source = "let mut x = 40\nprintln(x + 1)\nx = x + 1\n"
+with LiveBuffer("step.ny", {"step.ny": source}, stdout_limit=32) as live:
+    live.wait()
+    vm = live.vm
+    mark = vm.checkpoint("x")
+    assert mark["x"] == 41
+    before = vm.rerun()
+    live.push("step.ny", source.replace("println(x + 1)", "println(x + 3)"))
+    after = vm.replay(mark)
+    assert (before["stdout"], after["stdout"]) == (b"42\n", b"44\n")
+    assert before["run"] == after["run"] == 2
+```
+
+`checkpoint(*names)` reads 1–64 mutable globals at a waiting boundary.
+It checks the complete 64 KiB update budget at capture. `LiveCheckpoint`
+exposes `pid`, `generation`, `run` and `names` in request order. Look up
+values by exact name. The printed representation omits values. The SDK
+keeps no checkpoint history and writes none to the source journal.
+
+Reuse a checkpoint only in the session that made it, including after
+compatible edits. `replay` accepts the same arguments and probe options
+as `rerun` except for `updates`, which come from the checkpoint. Other
+globals and suspended locals continue. Files, UI, time and other effects
+are outside the checkpoint. Each replay performs real work and can
+repeat side effects. For matching profiler runs, exclude the initial run
+of each generation and compare an equal number of subsequent runs.
+
 ### Test a live desktop
 
 On Linux with GTK4 and a display, the attached VM exposes its own

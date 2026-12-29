@@ -80,6 +80,12 @@ def inspect(generation, run, names):
             + _state(names, False))
 
 
+def encode_updates(updates):
+    if not isinstance(updates, Mapping):
+        raise TypeError("updates requires a mapping of state names to values")
+    return _state(updates, True)
+
+
 def ui(generation, run, data):
     if not isinstance(data, bytes):
         raise TypeError("UI request requires bytes")
@@ -127,9 +133,7 @@ def encode(generation, run, args, source, probe, line, updates=None):
                 raise ValueError("rerun accepts up to 256 arguments and 64 KiB including terminators")
             data.extend(raw)
             data.append(0)
-    if updates is not None and not isinstance(updates, Mapping):
-        raise TypeError("updates requires a mapping of state names to values")
-    state = b"" if updates is None else _state(updates, True)
+    state = b"" if updates is None else encode_updates(updates)
     return (_HEADER.pack(b"HVU1" if state else b"HVR1", generation, run, len(path), len(name),
                          position, _UNSET if args is None else len(data)) + path + name + data + state)
 
