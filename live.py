@@ -401,6 +401,72 @@ def _deliver_profile(frame, event, emit, args):
         emit(dict(event="profile_rows", **frame.identity, sites=page))
 
 
+class _Stdout:
+    """Drain guest output independently of the private event channel."""
+
+    def __init__(self, stream, limit):
+        self.stream = stream
+        os.set_blocking(stream.fileno(), False)
+        self.limit = limit
+        self.prefix = bytearray()
+        self.size = 0
+        self.start = None
+
+    def read(self, count=65536):
+        chunk = self.stream.read(count)
+        if chunk == b"":
+            self.stream.close()
+        if not chunk:
+            return 0
+        self.size += len(chunk)
+        if len(self.prefix) < self.limit:
+            self.prefix.extend(chunk[:self.limit - len(self.prefix)])
+        return len(chunk)
+
+    def observe(self, event):
+        kind = event["event"]
+        if kind == "ready":
+            event["stdout_limit"] = self.limit
+        if kind in ("ready", "applied", "rerun") and self.start is None:
+            # A running, non-cooperative program can accept an edit before
+            # it returns. Preserve the full interval between two boundaries.
+            self.start = (event["generation"], event.get("run", 1))
+        if kind != "waiting":
+            return
+
+        # The VM flushes before parking. Drain exactly the queued bytes,
+        # even if select reported only the socket. A background writer
+        # cannot keep us here indefinitely by continuously refilling it.
+        if not self.stream.closed:
+            import fcntl
+            import termios
+            raw = fcntl.ioctl(self.stream.fileno(), termios.FIONREAD, struct.pack("i", 0))
+            left, = struct.unpack("i", raw)
+            while left > 0:
+                count = self.read(min(left, 65536))
+                if not count:
+                    raise RuntimeError("incomplete guest stdout at a live boundary")
+                left -= count
+        event["_stdout_hex"] = self.prefix.hex()
+        event["stdout_bytes"] = self.size
+        if self.start and self.start[0] != event["generation"]:
+            event["stdout_from"] = dict(generation=self.start[0], run=self.start[1])
+        self.start = None
+        self.prefix.clear()
+        self.size = 0
+
+    def finish(self, vm, deadline):
+        # Guest cleanup can itself print more than a pipe holds. There is
+        # no completed frame for those bytes, but the VM must be able to exit.
+        while not self.stream.closed and vm.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if select.select([self.stream], [], [], min(remaining, 0.05))[0]:
+                self.read()
+        self.stream.close()
+
+
 def _watch(project, emit, argv, cancelled, requests):
     # Serialize code replacement and reruns. A stale request cannot advance
     # a different generation or accidentally apply the same inputs twice.
@@ -422,8 +488,10 @@ def _watch(project, emit, argv, cancelled, requests):
         mode = []
         if project.args.profile:
             mode = ["--live-profile-counts" if project.args.profile == "counts" else "--live-profile"]
+        limit = project.args.stdout_limit
         vm = subprocess.Popen([project.interpreter, "--no-ai", *mode, "--live-fd",
                                str(child.fileno()), project.target, "--", *argv],
+                              stdout=subprocess.PIPE if limit else None, bufsize=0,
                               pass_fds=(child.fileno(),), start_new_session=True)
         child.close()
         buf = bytearray()
@@ -432,14 +500,22 @@ def _watch(project, emit, argv, cancelled, requests):
         sent = "startup"
         waiting = live_state = live_ui = False
         cooperative = True
+        capture = None
         try:
+            if limit:
+                capture = _Stdout(vm.stdout, limit)
             parent.sendall(initial)
             parent.setblocking(False)
             packet = None
+            next_scan = 0
             while not cancelled():
                 sockets = [parent] if requests.peer is None else [parent, requests.peer]
+                if capture and not capture.stream.closed:
+                    sockets.append(capture.stream)
                 reads, writes, _ = select.select(sockets, [parent] if packet else [], [],
                                                  0 if requests.pending else 0.06)
+                if capture and capture.stream in reads:
+                    capture.read()
                 if parent in reads:
                     part = parent.recv(65536)
                     if not part:
@@ -489,6 +565,8 @@ def _watch(project, emit, argv, cancelled, requests):
                         elif kind == "waiting":
                             waiting = True
                         builds.observe(event)
+                        if capture:
+                            capture.observe(event)
                         if project.args.profile:
                             if kind in ("ready", "applied", "rerun"):
                                 if kind != "rerun":
@@ -533,8 +611,14 @@ def _watch(project, emit, argv, cancelled, requests):
                         emit(dict(event=action + "_rejected", message=message, pid=vm.pid,
                                   generation=generation, run=run or 1))
                     del request
-                if not sent:
+                # A burst of small writes can wake select thousands of times.
+                # Keep checking source changes at the normal idle cadence
+                # without walking the dependency tree for every pipe read.
+                output_only = capture and reads == [capture.stream] and not writes and not request
+                if not sent and (not output_only or time.monotonic() >= next_scan):
                     update = builds.poll(generation, vm.pid)
+                    if capture:
+                        next_scan = time.monotonic() + 0.06
                     if update:
                         replacement, focus = update
                         packet, sent = memoryview(replacement), "edit"
@@ -544,7 +628,10 @@ def _watch(project, emit, argv, cancelled, requests):
             # receives 0 at its next point and can run normal cleanup.
             parent.close()
             try:
-                status = vm.wait(timeout=5)
+                deadline = time.monotonic() + 5
+                if capture:
+                    capture.finish(vm, deadline)
+                status = vm.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 vm.terminate()
                 try:
@@ -584,6 +671,13 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
+    limit = os.environ.pop("NIL_HIVE_STDOUT_LIMIT", None)
+    args.stdout_limit = None
+    if args.events_fd is not None and limit is not None:
+        if not (1 <= len(limit) <= 5 and limit.isascii() and limit.isdecimal()
+                and 1 <= int(limit) <= _rerun.MAX_STDOUT):
+            parser.error("invalid live stdout limit")
+        args.stdout_limit = int(limit)
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:
@@ -625,7 +719,12 @@ def main(argv=None):
             def emit(event):
                 line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
                 if output and event["event"] not in ("state_snapshot", "ui_result", "ui_rejected", "profile_rows"):
-                    print(line, file=output, flush=True)
+                    # Output bytes belong only to the private SDK peer.
+                    public = line
+                    if "_stdout_hex" in event:
+                        summary = {k: v for k, v in event.items() if k != "_stdout_hex"}
+                        public = json.dumps(summary, ensure_ascii=True, separators=(",", ":"))
+                    print(public, file=output, flush=True)
                 if peer is None:
                     print(line, file=sys.stderr, flush=True)
                 else:
