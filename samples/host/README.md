@@ -64,3 +64,13 @@ Carry the session, generation and run number with observations. Checked edits pr
 existing IDs. Rebuilding a graph from scratch can assign new ones.
 A normal return discards local bindings. Globals live for the VM session.
 Keep per-instance state in the host for persistence across process restarts.
+
+## Follow a forwarded parameter
+
+Run `python3 forward.py` with the SDK environment set. This places
+a Hivemind wrapper between the Ny loop and the accumulator in memory.
+Both revisions forward parameter 1 at call 3 in `step`. On frame two,
+visit three, the outer Ny line in `upstream` identifies the call that
+supplied the changed value. The program prints the same totals and
+the example checks all 15 visits again after restoring the loop.
+See [nested callers](../../README.md#follow-a-forwarded-argument).

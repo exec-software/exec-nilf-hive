@@ -6,13 +6,15 @@ import hashlib
 import re
 
 from . import _rerun
-from .causes import Callers, decode_callers, topology, validate_callers
+from .causes import Callers, decode_callers, topology, validate_callers, validate_paths
 from .regression import (MAX_FRAMES, MAX_REPORT_BYTES, _check_line, _frame, _json,
                          _state, _trace_key, _trace_setup, _trace_shape, _trace_target)
 
 VISIT_SCHEMA = "nil.visits.v1"
 CALLER_SCHEMA = "nil.visits.v2"
-VISIT_SCHEMAS = (VISIT_SCHEMA, CALLER_SCHEMA)
+PATH_SCHEMA = "nil.visits.v3"
+EXPLAINED_SCHEMAS = (CALLER_SCHEMA, PATH_SCHEMA)
+VISIT_SCHEMAS = (VISIT_SCHEMA, *EXPLAINED_SCHEMAS)
 MAX_DIFFERENCES = 128
 # Empty bytes are never a JSON value. A missing local differs from a visible null.
 _ABSENT = hashlib.sha256(b"").digest()
@@ -60,12 +62,17 @@ def validate_visits(report):
     if not isinstance(target.get("file"), str) or _trace_target(target["file"], line, probe) != target:
         raise ValueError("Invalid visit target")
     keys = {"schema", "generation", "target", "frames"}
-    explained = report["schema"] == CALLER_SCHEMA
+    explained = report["schema"] in EXPLAINED_SCHEMAS
     row_keys = {"probe_count", "columns", "state", "instructions", "exit_code", "stdout"}
     if explained:
         if probe is None or not _fingerprint(report.get("topology")):
             raise ValueError("Expected graph topology for explained visits")
         validate_callers(report.get("caller_table"))
+        codebook = report["caller_table"]
+        if report["schema"] == PATH_SCHEMA:
+            validate_paths(report.get("caller_paths"), report.get("caller_depth"), codebook)
+            codebook = report["caller_paths"]
+            keys.update(("caller_depth", "caller_paths"))
         used_callers = set()
         keys.update(("caller_table", "topology"))
         row_keys.add("callers")
@@ -87,7 +94,7 @@ def validate_visits(report):
                 or not isinstance(row["state"], dict) or not all(map(_fingerprint, row["state"].values()))):
             raise ValueError(f"Invalid visit frame {index + 1}")
         if explained:
-            decode_callers(row, report["caller_table"], used_callers)
+            decode_callers(row, codebook, used_callers)
         if names is None:
             names = row["state"].keys()
             if names:
@@ -105,7 +112,7 @@ def validate_visits(report):
             raise ValueError("Visit reference exceeds 64 MiB")
     if not any(row["probe_count"] for row in report["frames"]):
         raise ValueError("Visit reference contains no observations")
-    if explained and len(used_callers) != len(report["caller_table"]):
+    if explained and len(used_callers) != len(codebook):
         raise ValueError("Unused visit caller")
 
 
@@ -172,6 +179,7 @@ def capture_visits(vm, checkpoint=None, *, source, line=None, probe=None, frames
 
     Select an entry-relative source with line=N or probe=(function, id).
     Enable probe_caller=True on the session for graph explanations on comparison.
+    Add caller_depth=2..8 to follow unchanged forwarded parameters across calls.
     A checkpoint applies once at the start. Later frames carry state forward.
     The reference contains names and deterministic fingerprints. Keep it private.
     """
@@ -203,14 +211,19 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
         raise ValueError("Enable probe_stream=True to compare all visits")
     if vm.probe_caller and "line" in target:
         raise ValueError("Caller explanations require a graph probe")
-    if reference is not None and vm.probe_caller != (reference["schema"] == CALLER_SCHEMA):
-        raise ValueError("Use the same probe_caller setting as the visit reference")
-    callers = Callers(reference) if vm.probe_caller else None
+    if reference is not None:
+        if vm.probe_caller != (reference["schema"] in EXPLAINED_SCHEMAS):
+            raise ValueError("Use the same probe_caller setting as the visit reference")
+        if vm.caller_depth != reference.get("caller_depth", 1):
+            raise ValueError("Use the same caller_depth as the visit reference")
+    callers = Callers(reference, vm.caller_depth) if vm.probe_caller else None
     path = str(location["source"])
     key = _trace_key(target)
     field = "locals" if "line" in target else "values"
     start, generation = vm.run, vm.generation
     report = dict(schema=CALLER_SCHEMA if callers else VISIT_SCHEMA, generation=generation, target=target, frames=[])
+    if vm.caller_depth > 1:
+        report.update(schema=PATH_SCHEMA, caller_depth=vm.caller_depth)
     remaining = MAX_REPORT_BYTES - len(_json(report)) - 1
     counts = []
     instructions = 0
@@ -288,6 +301,8 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             raise RuntimeError(f"No visits to {key} in {frames} frame(s)")
         if callers is not None:
             report["caller_table"] = callers.table
+            if vm.caller_depth > 1:
+                report["caller_paths"] = callers.paths
             if remaining < callers.size:
                 raise ValueError("Visit reference exceeds 64 MiB")
         return report
