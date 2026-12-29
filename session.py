@@ -117,6 +117,7 @@ class LiveSession:
         if origins is not None and not profile:
             raise ValueError("origins require profile=True or 'counts'")
         self._profiling = profile
+        self._profile_root = None
         self._profile_rows = []
         self.profile = None
         if profile:
@@ -227,6 +228,7 @@ class LiveSession:
                 raise LiveError({"message": "invalid initial run for this revision"})
             self.run = 1
             if kind == "ready":
+                self._profile_root = event.pop("_profile_root", None)
                 # Hosts predating probe_limit always used eight for SDK sessions.
                 limit = event.get("probe_limit", _rerun.DEFAULT_PROBE_LIMIT)
                 if type(limit) is not int or limit != self._probe_limit:

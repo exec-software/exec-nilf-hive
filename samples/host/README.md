@@ -21,6 +21,13 @@ The host retains its own total. All calls to this module in one VM share
 the new counter. For independent instances, pass each instance's values
 through the typed ports or give each instance its own VM.
 
+Run `python3 check_inputs.py` to see a change that an output test misses.
+Starting from a checkpoint of six, the Ny caller sends `(6, 3)` and
+then `(4, 4)` to the same graph. Both calls print 12. The debugger
+identifies the first changed stop. Restoring the caller matches the
+original report in the third generation. All edits stay in a live buffer.
+See [the regression commands](../../README.md#compare-graph-probes).
+
 For a manual edit, run in a disposable copy of this folder with the SDK environment set.
 The checked-in binary is the input. `author.py` regenerates the original.
 
