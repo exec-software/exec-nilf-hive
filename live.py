@@ -139,7 +139,7 @@ class _Project:
                 fn, key = probe
                 key = int(key)
                 line = graph.node(fn, key)["offset"] + 1
-                focus = (graph.slice(fn, key, limit=self.args.limit, effects=self.args.effects),
+                focus = (graph.slice(fn, key, limit=self.args.probe_limit, effects=self.args.effects),
                          graph.parameters(fn))
             else:
                 line = requested_line
@@ -537,6 +537,8 @@ def _watch(project, emit, argv, cancelled, requests):
                             frame.consume(event)
                             continue
                         if kind == "ready":
+                            if requests.peer is not None:
+                                event["probe_limit"] = project.args.probe_limit
                             if project.args.profile and event.get("live_profile") is not True:
                                 raise ValueError("interpreter does not support live profiling")
                             if project.args.profile == "counts" and event.get("live_timing") is not False:
@@ -644,6 +646,17 @@ def _watch(project, emit, argv, cancelled, requests):
     return 0 if cancelled() and status == -signal.SIGTERM else status
 
 
+def _session_limit(parser, args, name, maximum, default=None):
+    """Consume private SDK options before any subprocess inherits them."""
+    raw = os.environ.pop(f"NIL_HIVE_{name.upper()}_LIMIT", None)
+    if args.events_fd is None or raw is None:
+        return default
+    if not (1 <= len(raw) <= len(str(maximum)) and raw.isascii() and raw.isdecimal()
+            and 1 <= int(raw) <= maximum):
+        parser.error(f"invalid live {name} limit")
+    return int(raw)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("entry", type=Path)
@@ -664,20 +677,15 @@ def main(argv=None):
     profiling.add_argument("--profile", action="store_true", help="measure VM work per completed frame")
     profiling.add_argument("--counts-only", dest="profile", action="store_const", const="counts",
                            help="measure VM counters without timing each instruction")
-    parser.add_argument("--limit", type=int, default=8)
+    parser.add_argument("--limit", type=int, default=_rerun.DEFAULT_PROBE_LIMIT)
     parser.add_argument("--debounce-ms", type=int, default=100)
     for tool in ("compiler", "interpreter", "assembler"):
         parser.add_argument("--" + tool, type=Path)
     argv = list(sys.argv[1:] if argv is None else argv)
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
-    limit = os.environ.pop("NIL_HIVE_STDOUT_LIMIT", None)
-    args.stdout_limit = None
-    if args.events_fd is not None and limit is not None:
-        if not (1 <= len(limit) <= 5 and limit.isascii() and limit.isdecimal()
-                and 1 <= int(limit) <= _rerun.MAX_STDOUT):
-            parser.error("invalid live stdout limit")
-        args.stdout_limit = int(limit)
+    args.stdout_limit = _session_limit(parser, args, "stdout", _rerun.MAX_STDOUT)
+    args.probe_limit = _session_limit(parser, args, "probe", _rerun.MAX_PROBE_LIMIT, args.limit)
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:
@@ -686,7 +694,7 @@ def main(argv=None):
         parser.error("buffered sessions require a private SDK event socket")
     if args.line is not None and args.line <= 0:
         parser.error("--line must be positive")
-    if not 1 <= args.limit <= 128 or not 0 <= args.debounce_ms <= 60000:
+    if not 1 <= args.limit <= _rerun.MAX_PROBE_LIMIT or not 0 <= args.debounce_ms <= 60000:
         parser.error("expected limit 1..128 and debounce-ms 0..60000")
     if (args.effects and not args.probe) or (args.source and not (args.probe or args.line)):
         parser.error("--effects requires --probe and --source requires a probe or line")
