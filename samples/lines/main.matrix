@@ -1,0 +1,8 @@
+book main
+variable total is 0
+main returns override integer begin paragraph
+    set total to total plus 1
+    value bias is total plus 3
+    say bias minus 3
+    give 0
+end paragraph

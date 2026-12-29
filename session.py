@@ -132,6 +132,7 @@ class LiveSession:
         self._closed = self._eof = self._stopping = False
         self._revision = {}
         root = Path(sdk or _sdk_root()).resolve()
+        self._via_djinn = project is not None
         folder = Path(project if project is not None else cwd or ".").resolve()
         if project is not None and folder.is_file():
             folder = folder.parent
@@ -324,6 +325,8 @@ class LiveSession:
                 msg = "live launcher closed without a final VM event"
                 if code is not None:
                     msg += f" (exit {code})"
+                if self._via_djinn and self.last is None:
+                    msg += ". Run djinn audit in the project directory and check the Djinn live log"
                 return self._record({"event": "error", "message": msg})
             self._buffer.extend(part)
 

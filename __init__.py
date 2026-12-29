@@ -10,7 +10,7 @@ from .origins import OriginMap, trace_origins
 from .frames import FrameWindow, NodeCosts
 from .editor import Binary, Call, Rejected, Source
 from .session import LiveCheckpoint, LiveError, LiveSession
-from .regression import ProbeMismatch, capture_probes, compare_probes
+from .regression import ProbeMismatch, capture_lines, capture_probes, compare_probes
 from .stream import LiveBuffer
 from .journal import LiveJournal
 from .graph import GRAPH_VERSION, Graph, Value, kernel
@@ -19,7 +19,8 @@ from .hvb import annotation, ensures, link, module, record
 REVISION = 1
 
 __all__ = ["REVISION", "GRAPH_VERSION", "Binary", "Call", "Graph", "LiveBuffer", "LiveCheckpoint",
-           "LiveJournal", "LiveError", "LiveSession", "ProbeMismatch", "capture_probes", "compare_probes",
+           "LiveJournal", "LiveError", "LiveSession", "ProbeMismatch",
+           "capture_lines", "capture_probes", "compare_probes",
            "Rejected", "Source", "Value", "alloc",
            "all_of", "annotation", "any_of", "array", "asm", "attempt", "borrow", "branch", "break_if",
            "call", "cell", "check", "choose", "current", "ensures", "fn",
