@@ -10,6 +10,7 @@ supply new arguments or move a probe in the already loaded program.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -61,6 +62,16 @@ class LiveError(RuntimeError):
                          f"live program stopped with status {event.get('status')}")
 
 
+def _decode_event(line):
+    try:
+        event = json.loads(line)
+        if isinstance(event, dict) and isinstance(event.get("event"), str):
+            return event
+    except (ValueError, RecursionError):
+        pass
+    raise LiveError({"message": "malformed JSON event on the live SDK channel"})
+
+
 class LiveSession:
     """Launch directly with entry=... or through Djinn with project=....
 
@@ -68,8 +79,11 @@ class LiveSession:
     frame. probe holds the first hit and probes holds the ordered hits
     retained for this run. Set probe_hits (1..128, default 1) to collect
     repeated visits to the first matching instruction. With probe_hits > 1,
-    the waiting event reports the total probe_count. state holds the
-    migration receipt from the last accepted code revision, when present.
+    the waiting event reports the total probe_count. Alternatively set
+    probe_stream=True and use consume_probes() to process every visit
+    without retaining previews. A run above 65,536 visits fails at the
+    waiting boundary. state holds the migration receipt from the last
+    accepted code revision, when present.
     probe_limit bounds upstream nodes and edges separately (1..128, default 8)
     for every graph probe, including probes selected on later runs.
     With profile=True, profile holds the last completed VM frame. Choose
@@ -83,7 +97,7 @@ class LiveSession:
     def __init__(self, entry=None, *, project=None, djinn=None, sdk=None, source=None,
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
-                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, _buffered=False):
+                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -103,8 +117,13 @@ class LiveSession:
         self._probe_limit = probe_limit
         if type(probe_hits) is not int or not 1 <= probe_hits <= _rerun.MAX_PROBE_HITS:
             raise ValueError(f"probe_hits must be an integer from 1 to {_rerun.MAX_PROBE_HITS}")
+        if type(probe_stream) is not bool or (probe_stream and probe_hits != 1):
+            raise ValueError("probe_stream must be a boolean and cannot be combined with repeated sampling")
         self._probe_hits = probe_hits
+        self._probe_stream = probe_stream
+        self._probe_consumer = None
         self._probes = []
+        self._reset_probes()
         if isinstance(args, (str, bytes)) or isinstance(includes, (str, bytes)):
             raise TypeError("args and includes require sequences of arguments")
         if subprocess.PIPE in (stdin, stdout, stderr):
@@ -130,7 +149,7 @@ class LiveSession:
         if profile:
             from .frames import FrameWindow
             self._history = FrameWindow(origins=origins)
-        self.pid = self.probe = self.status = self.last = self.state = None
+        self.pid = self.status = self.last = self.state = None
         self._checkpoint_owner = object()
         self.generation = self.run = 0
         self._at_boundary = False
@@ -151,7 +170,10 @@ class LiveSession:
         env.pop("NIL_HIVE_STDOUT_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_HITS_LIMIT", None)
-        if probe_hits > 1:
+        env.pop("NIL_HIVE_PROBE_STREAM", None)
+        if probe_stream:
+            env["NIL_HIVE_PROBE_STREAM"] = "1"
+        elif probe_hits > 1:
             env["NIL_HIVE_PROBE_HITS_LIMIT"] = str(probe_hits)
         if probe_limit != _rerun.DEFAULT_PROBE_LIMIT:
             env["NIL_HIVE_PROBE_LIMIT"] = str(probe_limit)
@@ -217,12 +239,42 @@ class LiveSession:
     @property
     def probe_hits(self):
         """Maximum number of probe events retained per run."""
-        return self._probe_hits
+        return 0 if self._probe_stream else self._probe_hits
+
+    @property
+    def probe_stream(self):
+        """Whether this session streams visits without retaining them."""
+        return self._probe_stream
 
     @property
     def probes(self):
         """The current run's retained hits in execution order."""
         return tuple(self._probes)
+
+    @contextmanager
+    def consume_probes(self, callback):
+        """Deliver each streamed probe read inside this block to callback(event).
+
+        The callback runs synchronously. Keep it brief and do not re-enter the
+        session. Trust a sequence only after its matching waiting receipt.
+        Outside this block the session still validates and discards each hit.
+        """
+        if not self._probe_stream:
+            raise RuntimeError("enable probe_stream=True to consume probes")
+        if self._probe_consumer is not None:
+            raise RuntimeError("a probe consumer is already active")
+        if not callable(callback):
+            raise TypeError("probe consumer must be callable")
+        self._probe_consumer = callback
+        try:
+            yield
+        finally:
+            self._probe_consumer = None
+
+    def _reset_probes(self):
+        self.probe = self._probe_location = None
+        self._probes.clear()
+        self._probe_count = 0
 
     @property
     def ui(self):
@@ -237,6 +289,10 @@ class LiveSession:
 
     def _record(self, event):
         kind = event["event"]
+        if self._probe_stream and kind in ("probe", "waiting"):
+            if (not self.generation or self._at_boundary
+                    or any(type(event.get(key)) is not int for key in ("pid", "generation", "run"))):
+                raise LiveError({"message": "unexpected live probe stream event"})
         pid = event.get("pid")
         if pid is not None:
             if self.pid is not None and self.pid != pid:
@@ -258,12 +314,13 @@ class LiveSession:
                 hits = event.get("probe_hits", 1)
                 if type(hits) is not int or hits != self._probe_hits:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_hits"})
+                if event.get("probe_stream", False) is not self._probe_stream:
+                    raise LiveError({"message": "live SDK host did not confirm the requested probe_stream"})
                 if event.get("stdout_limit") != self._stdout_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")
             self._at_boundary = False
-            self.probe = None
-            self._probes.clear()
+            self._reset_probes()
             self._revision = dict(event.get("digests", {}))
             self.state = event.get("state")
         elif event.get("generation", self.generation) != self.generation:
@@ -274,8 +331,7 @@ class LiveSession:
             self.run = event["run"]
             self._pending = None
             self._at_boundary = False
-            self.probe = None
-            self._probes.clear()
+            self._reset_probes()
         elif event.get("run", self.run) != self.run:
             raise LiveError({"message": "stale live run"})
         if kind == "profile_rows":
@@ -285,7 +341,13 @@ class LiveSession:
             self._profile_rows.extend(event["sites"])
             return event
         if kind == "waiting":
-            if self._probe_hits > 1:
+            if self._probe_stream:
+                count = event.get("probe_count")
+                if type(count) is int and count > _rerun.MAX_PROBE_STREAM:
+                    raise LiveError({"message": f"live probe stream exceeds {_rerun.MAX_PROBE_STREAM} visits"})
+                if type(count) is not int or count != self._probe_count:
+                    raise LiveError({"message": "incomplete live probe stream"})
+            elif self._probe_hits > 1:
                 count = event.get("probe_count")
                 if (type(count) is not int or not 0 <= count < 1 << 63
                         or len(self._probes) != min(count, self._probe_hits)):
@@ -323,14 +385,26 @@ class LiveSession:
                     elif slot["type"] == "f64":
                         slot["value"] = float(slot["value"])
         elif kind == "probe":
-            hit = event.get("hit", 1 if self._probe_hits == 1 else None)
-            if (self._at_boundary or type(hit) is not int or hit != len(self._probes) + 1
-                    or hit > self._probe_hits):
+            limit = _rerun.MAX_PROBE_STREAM if self._probe_stream else self._probe_hits
+            hit = event.get("hit", 1 if limit == 1 else None)
+            if (self._at_boundary or type(hit) is not int or hit != self._probe_count + 1
+                    or hit > limit):
                 raise LiveError({"message": "unexpected live probe hit"})
+            source, line, pc = event.get("source"), event.get("line"), event.get("pc")
+            location = (source, line, pc)
+            if self._probe_stream and (
+                    not isinstance(source, str) or not source or type(line) is not int or line < 1
+                    or type(pc) is not int or pc < 0
+                    or not isinstance(event.get("values", event.get("locals")), dict)):
+                raise LiveError({"message": "invalid live probe event"})
+            if self._probe_location is not None and location != self._probe_location:
+                raise LiveError({"message": "live probe location changed during a run"})
+            self._probe_location = location
+            self._probe_count = hit
+            if self._probe_stream:
+                return event  # Do not retain a streamed preview in last, probe or probes.
             if not self._probes:
                 self.probe = event
-            elif any(self._probes[0].get(key) != event.get(key) for key in ("source", "line", "pc")):
-                raise LiveError({"message": "live probe location changed during a run"})
             self._probes.append(event)
         if kind == "stopped":
             self.status = event["status"]
@@ -343,16 +417,18 @@ class LiveSession:
             return None
         deadline = time.monotonic() + timeout
         while True:
+            if self._invalid_stream:
+                self._buffer.clear()
             end = self._buffer.find(b"\n")
             if end > _MAX_EVENT or (end < 0 and len(self._buffer) > _MAX_EVENT):
+                self._invalid_stream = True
+                self.stop()
                 raise LiveError({"message": "oversized SDK event"})
             if end >= 0:
                 line = self._buffer[:end]
                 del self._buffer[:end + 1]
-                if self._invalid_stream:
-                    continue
                 try:
-                    event = self._record(json.loads(line))
+                    event = self._record(_decode_event(line))
                 except LiveError:
                     # Drain pending events on close without parsing them.
                     # An older host can already have sent a probe after a
@@ -362,12 +438,19 @@ class LiveSession:
                     raise
                 if event["event"] == "profile_rows":
                     continue
+                if event["event"] == "probe" and self._probe_consumer is not None:
+                    self._probe_consumer(event)
                 return event
             if not select.select([self._channel], [], [], max(0, deadline - time.monotonic()))[0]:
                 return None
             part = self._channel.recv(65536)
             if not part:
                 self._eof = True
+                if self._invalid_stream:
+                    return None
+                if self._buffer:
+                    self._buffer.clear()
+                    raise LiveError({"message": "live SDK channel closed mid-event. Drain each session promptly"})
                 if self.last and self.last["event"] == "error":
                     return None
                 code = self._process.poll()

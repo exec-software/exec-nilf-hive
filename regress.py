@@ -14,6 +14,7 @@ from .regression import (LINE_SCHEMA, TRACE_SCHEMA, MAX_FRAMES, MAX_REPORT_BYTES
                          ProbeMismatch, _selection, _trace_target, capture_lines, capture_probes,
                          capture_trace, compare_probes, validate_probes)
 from .session import LiveSession
+from .visits import MAX_DIFFERENCES, VISIT_SCHEMA, capture_visits, compare_visits, validate_visits
 
 
 class _Parser(argparse.ArgumentParser):
@@ -55,21 +56,33 @@ def _reference(path):
     except RecursionError:
         raise ValueError("probe reference nesting is too deep") from None
     check(report)
-    validate_probes(report)
+    if isinstance(report, dict) and report.get("schema") == VISIT_SCHEMA:
+        validate_visits(report)
+    else:
+        validate_probes(report)
     return report
 
 
 def _trace_options(parser, args):
-    if args.probe is None and args.hits is None and args.frames is None:
+    if args.max_differences is not None:
+        if not args.all_visits or not args.against or not 0 <= args.max_differences <= MAX_DIFFERENCES:
+            parser.error(f"--max-differences requires --all-visits --against and a limit of 0..{MAX_DIFFERENCES}")
+    else:
+        args.max_differences = 8
+    if not args.all_visits and args.probe is None and args.hits is None and args.frames is None:
         return None
     if args.max_sites is not None or args.require_all:
         parser.error("--max-sites and --require-all apply only to site sweeps")
-    if args.hits is None:
+    if args.all_visits and args.save and args.against:
+        parser.error("choose either --save or --against for --all-visits")
+    if not args.all_visits and args.hits is None:
         args.hits = 8
     if args.frames is None:
         args.frames = 1
-    if not 2 <= args.hits <= _rerun.MAX_PROBE_HITS or not 1 <= args.frames <= MAX_FRAMES:
-        parser.error(f"expected --hits 2..{_rerun.MAX_PROBE_HITS} and --frames 1..{MAX_FRAMES}")
+    if args.hits is not None and not 2 <= args.hits <= _rerun.MAX_PROBE_HITS:
+        parser.error(f"expected --hits 2..{_rerun.MAX_PROBE_HITS}")
+    if not 1 <= args.frames <= MAX_FRAMES:
+        parser.error(f"expected --frames 1..{MAX_FRAMES}")
     if args.probe is not None:
         source, function, number = args.probe
         if not number.isascii() or not number.isdecimal() or len(number) > 10:
@@ -81,6 +94,11 @@ def _trace_options(parser, args):
 
 
 def _summary(report):
+    if report["schema"] == VISIT_SCHEMA:
+        rows = report["frames"]
+        counts = [row["probe_count"] for row in rows]
+        return dict(schema="nil.visits-summary.v1", frames=len(rows), counts=counts, visits=sum(counts),
+                    instructions=sum(row["instructions"] for row in rows))
     if report["schema"] == TRACE_SCHEMA:
         rows = report["frames"]
         visits = sum(row["probe_count"] for row in rows)
@@ -117,7 +135,12 @@ def main(argv=None, *, sdk=None, prog=None):
     scope.add_argument("--function", metavar="NAME", help="probe a single function name across graph files")
     scope.add_argument("--probe", nargs=3, metavar=("FILE", "FUNCTION", "ID"),
                        help="trace one graph node at an entry-relative path")
-    parser.add_argument("--hits", type=int, help="retain the first 2..128 visits per frame at one site (default 8 in traces)")
+    coverage = parser.add_mutually_exclusive_group()
+    coverage.add_argument("--hits", type=int, help="retain the first 2..128 visits per frame at one site (default 8 in traces)")
+    coverage.add_argument("--all-visits", action="store_true",
+                          help="fingerprint every visit to one site, up to 65536 per frame")
+    parser.add_argument("--max-differences", type=int, metavar="N",
+                        help="keep 0..128 differences with --all-visits --against (default 8), count all")
     parser.add_argument("--frames", type=int, help="trace one site for 1..120 consecutive runs after warmup")
     parser.add_argument("--probe-limit", type=int,
                         help="bound on upstream nodes and edges per site (default 32)")
@@ -128,8 +151,9 @@ def main(argv=None, *, sdk=None, prog=None):
                         help="require every upstream value to be visible for straight-line graphs")
     parser.add_argument("--against", type=Path, metavar="FILE", help="compare with a saved report")
     parser.add_argument("--save", type=Path, metavar="FILE",
-                        help="write a detailed reference with values and output to a new private file")
-    parser.add_argument("--details", action="store_true", help="include guest output and debugger values")
+                        help="write a new private reference, using fingerprints with --all-visits")
+    parser.add_argument("--details", action="store_true",
+                        help="include private data, limited to changed current inputs on an all-visit comparison")
     argv = list(sys.argv[1:] if argv is None else argv)
     cut = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:cut])
@@ -163,13 +187,15 @@ def main(argv=None, *, sdk=None, prog=None):
     try:
         # Check the saved data before running even the warmup frame.
         reference = _reference(args.against) if args.against else None
-        if reference and (reference["schema"] == TRACE_SCHEMA) != (trace is not None):
+        if reference and (reference["schema"] == VISIT_SCHEMA) != args.all_visits:
+            parser.error("choose the same --all-visits mode as the reference")
+        if reference and (reference["schema"] in (TRACE_SCHEMA, VISIT_SCHEMA)) != (trace is not None):
             parser.error("choose the same trace or sweep mode as the reference")
         if reference and trace:
-            if (trace != reference["target"] or reference["hit_limit"] != args.hits
+            if (trace != reference["target"] or reference.get("hit_limit") != args.hits
                     or len(reference["frames"]) != args.frames
                     or set(args.state) != reference["frames"][0]["state"].keys()):
-                parser.error("use the same trace target, --frames, --hits and --state as the reference")
+                parser.error("use the same target, frame count, coverage and --state as the reference")
         elif reference and (reference["schema"] == LINE_SCHEMA) != line_mode:
             parser.error("choose the same graph or line mode as the reference")
         elif reference and line_mode:
@@ -182,13 +208,21 @@ def main(argv=None, *, sdk=None, prog=None):
         with LiveSession(args.entry, project=args.project, djinn=args.djinn, includes=args.includes, sdk=sdk,
                          args=argv[cut + 1:], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          wait_for_fix=False, profile="counts", stdout_limit=_rerun.MAX_STDOUT,
-                         probe_limit=args.probe_limit or 32, probe_hits=args.hits or 1) as vm:
+                         probe_limit=args.probe_limit or 32, probe_hits=args.hits or 1,
+                         probe_stream=args.all_visits) as vm:
             vm.wait(timeout=args.timeout)
             mark = vm.checkpoint(*args.state, timeout=args.timeout) if args.state else None
+            if args.all_visits and reference is not None:
+                result = compare_visits(vm, reference, mark, max_differences=args.max_differences,
+                                        details=args.details, timeout=args.timeout)
+                print(json.dumps(result, separators=(",", ":"), allow_nan=False),
+                      file=sys.stdout if result["matched"] else sys.stderr)
+                return 0 if result["matched"] else 1
             if trace:
                 probe = (trace["function"], trace["id"]) if "id" in trace else None
-                result = capture_trace(vm, mark, source=trace["file"], line=trace.get("line"),
-                                       probe=probe, frames=args.frames, timeout=args.timeout)
+                capture = capture_visits if args.all_visits else capture_trace
+                result = capture(vm, mark, source=trace["file"], line=trace.get("line"),
+                                 probe=probe, frames=args.frames, timeout=args.timeout)
             elif line_mode:
                 result = capture_lines(vm, mark, lines=args.line, max_sites=args.max_sites, timeout=args.timeout)
             else:
