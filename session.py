@@ -67,6 +67,8 @@ class LiveSession:
     read(0) is nonblocking. wait() consumes events through the next completed
     frame. The latest probe belongs to the current run. state holds the
     migration receipt from the last accepted code revision, when present.
+    probe_limit bounds upstream nodes and edges separately (1..128, default 8)
+    for every graph probe, including probes selected on later runs.
     With profile=True, profile holds the last completed VM frame. Choose
     profile="counts" to skip per-instruction clock reads. Supply origins
     keyed by profile filename to query generator lines. A rejected
@@ -78,7 +80,7 @@ class LiveSession:
     def __init__(self, entry=None, *, project=None, djinn=None, sdk=None, source=None,
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
-                 _buffered=False):
+                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -93,6 +95,9 @@ class LiveSession:
             raise ValueError("choose a graph probe or a source line")
         if source is not None and probe is None and line is None:
             raise ValueError("source requires a graph probe or a line")
+        if type(probe_limit) is not int or not 1 <= probe_limit <= _rerun.MAX_PROBE_LIMIT:
+            raise ValueError(f"probe_limit must be an integer from 1 to {_rerun.MAX_PROBE_LIMIT}")
+        self._probe_limit = probe_limit
         if isinstance(args, (str, bytes)) or isinstance(includes, (str, bytes)):
             raise TypeError("args and includes require sequences of arguments")
         if subprocess.PIPE in (stdin, stdout, stderr):
@@ -131,9 +136,12 @@ class LiveSession:
             folder = folder.parent
         env = dict(os.environ, NIL_SDK=str(root))
         # Djinn already transports the environment to its isolated SDK host.
-        # Consume this flag there so it cannot become an application argument.
+        # The host consumes these settings before launching the guest.
         env.pop("NIL_HIVE_PROFILE", None)
         env.pop("NIL_HIVE_STDOUT_LIMIT", None)
+        env.pop("NIL_HIVE_PROBE_LIMIT", None)
+        if probe_limit != _rerun.DEFAULT_PROBE_LIMIT:
+            env["NIL_HIVE_PROBE_LIMIT"] = str(probe_limit)
         if stdout_limit is not None:
             env["NIL_HIVE_STDOUT_LIMIT"] = str(stdout_limit)
         if profile:
@@ -219,6 +227,10 @@ class LiveSession:
                 raise LiveError({"message": "invalid initial run for this revision"})
             self.run = 1
             if kind == "ready":
+                # Hosts predating probe_limit always used eight for SDK sessions.
+                limit = event.get("probe_limit", _rerun.DEFAULT_PROBE_LIMIT)
+                if type(limit) is not int or limit != self._probe_limit:
+                    raise LiveError({"message": "live SDK host did not confirm the requested probe_limit"})
                 if event.get("stdout_limit") != self._stdout_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")

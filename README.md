@@ -1199,6 +1199,51 @@ with LiveSession(project=".", source="code/terrain/trail.hvb",
     print(vm.run, vm.probe["locals"])
 ```
 
+### Inspect a longer chain of values
+
+Pass `probe_limit=32` to `LiveSession` or `LiveBuffer`, including a
+Djinn project. The default is 8. Choose an integer from 1 through 128.
+The limit applies separately to upstream nodes and edges and stays in
+effect across edits, reruns and checkpoint replay. You can set it before
+choosing the first probe. The profiler still collects the same sites.
+
+This example replays a scratchpad and checks every input to the last
+negation. Run it with the packaged `hive.zip` on the Python path.
+
+```python
+from hive import LiveBuffer, scratchpad, show, state
+
+x = state("x", "i32", 1)
+with scratchpad(x) as pad:
+    value = x.v
+    for _ in range(10):
+        value = -value
+    show(value)
+    x.v = value + 1
+
+with LiveBuffer("step.hvb", {"step.hvb": bytes(pad)},
+                probe_limit=32, stdout_limit=16) as live:
+    live.wait()
+    mark = live.vm.checkpoint("x")
+    live.vm.replay(mark, probe=("main", value.id))
+    hit = live.vm.probe
+    if hit is None:
+        raise RuntimeError("The run never reached this operation")
+    if hit["truncated"] or hit.get("locals_truncated"):
+        raise RuntimeError("Incomplete debugger sample")
+    assert len(hit["nodes"]) == 11 and len(hit["values"]) == 10
+    print(hit["values"])
+```
+
+`truncated` means the graph exceeded the node or edge limit. Increase
+`probe_limit` when opening the session or inspect a closer producer.
+`locals_truncated` means the VM clipped the available locals. A larger
+graph limit cannot restore them. The stop occurs before the root executes.
+Values include only visible producers.
+
+The command-line host retains its existing `--limit` behavior for both
+graph probes and the printed profile ranking.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including
