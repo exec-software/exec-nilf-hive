@@ -1359,6 +1359,68 @@ References contain private data. If Djinn closes before sending an
 event, check `djinn audit` in the project directory and the build log.
 Use a fresh project setup when moving the sources to another directory.
 
+### Follow a loop across frames
+
+Choose one line or graph operation and record consecutive runs after
+warmup. In [samples/host](samples/host), `loop.ny` calls the accumulator
+five times a frame. The third call of the second measured frame temporarily
+adds seven to its input and subtracts the same amount from the result.
+
+```sh
+work="$(mktemp -d)"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --hits 3 \
+  --probe accumulator.hvb advance 6 --save "$work/loop.json"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --hits 3 \
+  --probe accumulator.hvb advance 6 --against "$work/loop.json"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --hits 3 --line loop.ny:9
+```
+
+The summary counts 15 visits, nine retained hits and six omitted hits.
+In a copy, change `then 7` to `then 9` and compare again. The output
+still reads 20, 30 and 40. The graph diagnostic identifies input `1`
+at frame 2, hit 3. A line comparison identifies `bias` at the same
+point. All indices are one-based. The default summary omits guest data.
+
+For one graph operation, use `--probe FILE FUNCTION ID`. For a Ny or
+Matrix line, use `--line FILE:N` with `--hits` or `--frames`. Paths
+are entry-relative. A trace defaults to one frame and eight hits.
+Choose 1–120 frames and 2–128 hits per frame. Ordinary sweeps still
+sample one hit per site.
+
+```python
+from hive import LiveSession, capture_trace, compare_probes
+
+with LiveSession("loop.ny", profile="counts", stdout_limit=256, probe_hits=3) as vm:
+    vm.wait()
+    mark = vm.checkpoint("total")
+    def record():
+        return capture_trace(vm, mark, source="loop.ny", line=9, frames=3)
+    before = record()
+    assert before["frames"][1]["hits"][2]["locals"]["bias"] == 7
+    compare_probes(record(), before)
+```
+
+`capture_trace` restores the checkpoint once at the start. Each next
+run advances from the preceding state. There is no discovery run.
+For a cooperative application, each frame ends at its next live
+boundary. For a command-line application, each frame runs the entry
+again. A checkpoint cannot rewind external effects, run numbers or
+suspended locals. To compare an animation driven by run number, start
+at the same warm boundary in each revision.
+
+In each run, the VM takes the first instruction reached at the target
+and counts visits to that instruction. Other instructions sharing a
+line do not add hits. `vm.probe` stays the first observation and
+`vm.probes` holds the ordered previews. With `probe_hits` above one,
+the waiting event includes the full `probe_count`. Individual frames
+may have zero visits. A trace with no visits fails.
+
+Comparisons check retained previews, total visits, output, exit codes,
+selected state and the observed graph slice. Changes confined to
+omitted values can go unseen. Detailed trace files include guest data.
+Use `ProbeMismatch.frame`, `.hit` and `.local` for the first differing
+observation. A graph input uses its node ID as the local name.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including

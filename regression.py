@@ -12,6 +12,8 @@ from ._rerun import MAX_PROBE_LIMIT, MAX_STDOUT
 
 SCHEMA = "nil.probes.v1"
 LINE_SCHEMA = "nil.lines.v1"
+TRACE_SCHEMA = "nil.trace.v1"
+MAX_FRAMES = 120
 MAX_SITES = 16384
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 
@@ -19,9 +21,14 @@ MAX_REPORT_BYTES = 64 * 1024 * 1024
 class ProbeMismatch(ValueError):
     """First differing field and optional site, without printing observed values."""
 
-    def __init__(self, generation, field, site=None, *, local=None):
+    def __init__(self, generation, field, site=None, *, local=None, frame=None, hit=None):
         self.generation, self.field, self.site, self.local = generation, field, site, local
+        self.frame, self.hit = frame, hit
         where = f" at {site}" if site is not None else ""
+        if frame is not None:
+            where += f" in frame {frame}"
+        if hit is not None:
+            where += f", hit {hit}"
         if local is not None:
             where += f" (local {local})"
         super().__init__(f"Generation {generation} differs in {field}{where}")
@@ -118,6 +125,13 @@ def _state(vm, checkpoint, timeout):
     slots = vm.inspect_state(*checkpoint.names, timeout=timeout)
     return {name: dict(type=slots[name]["type"], before=encode(checkpoint[name]),
                        after=encode(slots[name]["value"])) for name in checkpoint.names}
+
+
+def _output(frame):
+    try:
+        return {"stdout": frame["stdout"].decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"stdout_hex": frame["stdout"].hex()}
 
 
 def _frame(vm, checkpoint, timeout, **location):
@@ -242,10 +256,7 @@ def _capture(vm, checkpoint, max_sites, timeout, *, function=None, require_all=F
     report["matching_probes"] = probes
     if function is not None:
         report["function"] = function
-    try:
-        report["stdout"] = frame["stdout"].decode("utf-8")
-    except UnicodeDecodeError:
-        report["stdout_hex"] = frame["stdout"].hex()
+    report.update(_output(frame))
     size = len(_json(report))
     for key, site in sites.items():
         path = paths[key]
@@ -265,11 +276,105 @@ def _capture(vm, checkpoint, max_sites, timeout, *, function=None, require_all=F
         if (hit["source"] != str(path) or hit["generation"] != report["generation"]
                 or hit["run"] != result["run"] or hit["pid"] != result["pid"]):
             raise RuntimeError(f"Unexpected probe revision, run or source at {key}")
-        probe = {k: v for k, v in hit.items() if k not in ("pid", "pc", "source", "run")}
+        probe = {k: v for k, v in hit.items() if k not in ("pid", "pc", "source", "run", "hit")}
         size += len(_json(key)) + len(_json(probe)) + 2
         if size > MAX_REPORT_BYTES:
             raise ValueError("Probe report exceeds 64 MiB")
         probes[key] = probe
+    return report
+
+
+def _trace_target(source, line, probe):
+    name = os.path.normpath(os.fspath(source))
+    if (not isinstance(name, str) or os.path.isabs(name) or "\0" in name
+            or len(os.fsencode(name)) > 16384):
+        raise ValueError("Expected an entry-relative trace source")
+    if (line is None) == (probe is None):
+        raise ValueError("Select one source line or graph node for a trace")
+    if line is not None:
+        _line_key(name, line)
+        return dict(file=name, line=line)
+    if (not name.lower().endswith(".hvb") or not isinstance(probe, (list, tuple))
+            or len(probe) != 2 or not isinstance(probe[0], str) or not probe[0]
+            or "\0" in probe[0] or len(probe[0].encode()) > 1024
+            or type(probe[1]) is not int or not 1 <= probe[1] <= 0x7fffffff):
+        raise ValueError("Expected an .hvb file, graph function and positive node ID")
+    return dict(file=name, function=probe[0], id=probe[1])
+
+
+def _trace_key(target):
+    return _line_key(target["file"], target["line"]) if "line" in target else _key(target)
+
+
+def _trace_shape(hit, target, key):
+    nodes = hit.get("nodes")
+    if (not isinstance(nodes, list) or not nodes or not isinstance(nodes[0], list)
+            or len(nodes[0]) < 2 or type(hit.get("line")) is not int or hit["line"] < 1):
+        raise ValueError(f"Invalid graph trace at {key}")
+    site = dict(target, op=nodes[0][1], line=hit["line"])
+    _check_hit(hit, site, key, False)
+    return {k: hit[k] for k in ("nodes", "edges", "line", "root", "direction", "function", "truncated")}
+
+
+def capture_trace(vm, checkpoint=None, *, source, line=None, probe=None, frames=1, timeout=30):
+    """Advance a parked session by exactly frames runs, retaining one site's ordered hits.
+
+    Open with profile, stdout_limit and probe_hits of 2..128. Specify an
+    entry-relative source and either line=N or probe=(function, node).
+    Restore a checkpoint only on the first frame. Later frames continue
+    from the previous frame's state. External effects repeat.
+    """
+    target = _trace_target(source, line, probe)
+    if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
+        raise ValueError(f"frames must be an integer from 1 to {MAX_FRAMES}")
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
+    vm._require_boundary()
+    if not vm._profiling or vm._stdout_limit is None or not vm._profile_root or vm.probe_hits < 2:
+        raise ValueError("Enable profile, stdout_limit and probe_hits of at least two for a trace")
+    path = Path(os.path.abspath(Path(vm._profile_root) / target["file"]))
+    key = _trace_key(target)
+    location = dict(source=path, line=line) if line is not None else dict(source=path, probe=probe)
+    rows = []
+    start = vm.run
+    report = dict(schema=TRACE_SCHEMA, generation=vm.generation, target=target,
+                  hit_limit=vm.probe_hits, frames=rows)
+    size = len(_json(report)) + 1
+    for index in range(1, frames + 1):
+        # No discovery pass. A cooperative VM can use its run number as a clock.
+        frame, profile = _frame(vm, checkpoint if index == 1 else None, timeout, **location)
+        location = {}  # Keep the bound probe without reloading the source.
+        if frame["generation"] != report["generation"] or frame["run"] != start + index:
+            raise RuntimeError(f"Live revision or run changed during frame {index}")
+        state = _state(vm, checkpoint, timeout)
+        if rows:
+            for name, slot in state.items():
+                slot["before"] = rows[-1]["state"][name]["after"]
+        hits = []
+        row = dict(probe_count=frame["probe_count"], hits=hits, state=state,
+                   instructions=profile["totals"]["instructions"],
+                   exit_code=profile["exit_code"], **_output(frame))
+        for hit in vm.probes:
+            if (hit.get("source") != str(path) or
+                    any(hit.get(k) != frame[k] for k in ("pid", "run", "generation"))):
+                raise RuntimeError(f"Unexpected trace revision, run or source at {key}")
+            if line is not None:
+                _check_line(hit, key, line)
+                hits.append({"locals": hit["locals"]})
+            else:
+                shape = _trace_shape(hit, target, key)
+                if "graph" not in report:
+                    report["graph"] = shape
+                    size += len(_json(shape)) + len(',"graph":')
+                elif report["graph"] != shape:
+                    raise RuntimeError(f"Graph slice changed during trace at {key}")
+                hits.append({"values": hit["values"]})
+        size += len(_json(row)) + bool(rows)
+        if size > MAX_REPORT_BYTES:
+            raise ValueError("Probe report exceeds 64 MiB")
+        rows.append(row)
+    if not any(row["probe_count"] for row in rows):
+        raise RuntimeError(f"No visits to {key} in {frames} frame(s)")
     return report
 
 
@@ -302,9 +407,12 @@ def _validate_lines(report):
             _check_line(hit, key, hit["line"])
         except RuntimeError as error:
             raise ValueError(str(error)) from error
-    state = report.get("state")
+    _validate_state(report.get("state"))
+
+
+def _validate_state(state):
     if not isinstance(state, dict):
-        raise ValueError("Missing checkpoint state in line reference")
+        raise ValueError("Missing checkpoint state in reference")
     if state:
         _rerun.inspect(0, 0, state)
     for name, slot in state.items():
@@ -313,15 +421,9 @@ def _validate_lines(report):
             raise ValueError(f"Invalid checkpoint values for {name}")
 
 
-def validate_probes(report):
-    """Check a detailed reference before executing any guest code."""
-    if not isinstance(report, dict) or report.get("schema") not in (SCHEMA, LINE_SCHEMA):
-        raise ValueError(f"Expected a {SCHEMA} or {LINE_SCHEMA} reference saved with --save or --details")
-    generation = report.get("generation")
-    if type(generation) is not int or generation < 1 or type(report.get("exit_code")) is not int:
-        raise ValueError("Invalid probe generation or exit code")
-    if "function" in report and (not isinstance(report["function"], str) or not report["function"]):
-        raise ValueError("Invalid probe function selector")
+def _validate_output(report):
+    if type(report.get("exit_code")) is not int:
+        raise ValueError("Invalid probe exit code")
     if ("stdout" in report) == ("stdout_hex" in report):
         raise ValueError("Expected exactly one probe output representation")
     if "stdout" in report:
@@ -330,6 +432,106 @@ def validate_probes(report):
     elif (not isinstance(report["stdout_hex"], str) or len(report["stdout_hex"]) > MAX_STDOUT * 2
           or not re.fullmatch(r"(?:[0-9a-f]{2})*", report["stdout_hex"])):
         raise ValueError("Invalid probe output bytes")
+
+
+def _validate_trace(report):
+    target, limit, rows = report.get("target"), report.get("hit_limit"), report.get("frames")
+    if (not isinstance(target, dict) or not isinstance(target.get("file"), str)
+            or type(limit) is not int or not 2 <= limit <= _rerun.MAX_PROBE_HITS
+            or not isinstance(rows, list) or not 1 <= len(rows) <= MAX_FRAMES):
+        raise ValueError("Invalid trace target, hit limit or frame count")
+    line = target.get("line")
+    probe = None if line is not None else (target.get("function"), target.get("id"))
+    if _trace_target(target["file"], line, probe) != target:
+        raise ValueError("Invalid trace target")
+    key = _trace_key(target)
+    if line is None:
+        graph = report.get("graph")
+        if not isinstance(graph, dict):
+            raise ValueError("Missing graph slice in trace")
+        try:
+            shape = _trace_shape(dict(graph, event="probe", values={}), target, key)
+        except RuntimeError as error:
+            raise ValueError(str(error)) from error
+        if shape != graph:
+            raise ValueError("Invalid trace graph metadata")
+        producers = {str(n[0]) for n in shape["nodes"][1:]}
+    elif "graph" in report:
+        raise ValueError("Unexpected graph in line trace")
+    previous = None
+    for index, row in enumerate(rows, 1):
+        if (not isinstance(row, dict) or type(row.get("probe_count")) is not int
+                or not 0 <= row["probe_count"] < 1 << 63 or not isinstance(row.get("hits"), list)
+                or len(row["hits"]) != min(row["probe_count"], limit)
+                or type(row.get("instructions")) is not int or row["instructions"] < 0):
+            raise ValueError(f"Invalid hit coverage or counters in frame {index}")
+        _validate_output(row)
+        _validate_state(row.get("state"))
+        state = row["state"]
+        if previous is not None and (state.keys() != previous.keys() or any(
+                slot["type"] != previous[name]["type"] or
+                _json(slot["before"]) != _json(previous[name]["after"]) for name, slot in state.items())):
+            raise ValueError(f"Discontinuous checkpoint state in frame {index}")
+        previous = state
+        for hit in row["hits"]:
+            field = "locals" if line is not None else "values"
+            if not isinstance(hit, dict) or set(hit) != {field} or not isinstance(hit[field], dict):
+                raise ValueError(f"Invalid observation in frame {index}")
+            if line is None:
+                if not hit[field].keys() <= producers:
+                    raise ValueError(f"Unexpected graph inputs in frame {index}")
+            else:
+                try:
+                    _check_line(dict(hit, event="probe", line=line), key, line)
+                except RuntimeError as error:
+                    raise ValueError(str(error)) from error
+    if not any(row["probe_count"] for row in rows):
+        raise ValueError("Trace contains no observations")
+
+
+def _difference(left, right):
+    for name in sorted(left.keys() | right.keys()):
+        if name not in left or name not in right or _json(left[name]) != _json(right[name]):
+            return name
+    return None
+
+
+def _compare_trace(actual, expected):
+    generation = actual["generation"]
+    key = _trace_key(actual["target"])
+    for name in ("target", "hit_limit"):
+        if actual[name] != expected[name]:
+            raise ProbeMismatch(generation, name, key)
+    if len(actual["frames"]) != len(expected["frames"]):
+        raise ProbeMismatch(generation, "frames", key)
+    field = "locals" if "line" in actual["target"] else "values"
+    for index, (left, right) in enumerate(zip(actual["frames"], expected["frames"]), 1):
+        for ordinal, (a, b) in enumerate(zip(left["hits"], right["hits"]), 1):
+            name = _difference(a[field], b[field])
+            if name is not None:
+                raise ProbeMismatch(generation, field, key, frame=index, hit=ordinal, local=name)
+        for name in ("probe_count", "exit_code", "stdout", "stdout_hex"):
+            if left.get(name) != right.get(name):
+                raise ProbeMismatch(generation, name, key, frame=index)
+        slot = _difference(left["state"], right["state"])
+        if slot is not None:
+            raise ProbeMismatch(generation, "state", slot, frame=index)
+    if _json(actual.get("graph")) != _json(expected.get("graph")):
+        raise ProbeMismatch(generation, "graph", key)
+
+
+def validate_probes(report):
+    """Check a detailed reference before executing any guest code."""
+    if not isinstance(report, dict) or report.get("schema") not in (SCHEMA, LINE_SCHEMA, TRACE_SCHEMA):
+        raise ValueError("Expected a detailed probe reference saved with --save or --details")
+    generation = report.get("generation")
+    if type(generation) is not int or generation < 1:
+        raise ValueError("Invalid probe generation")
+    if report["schema"] == TRACE_SCHEMA:
+        return _validate_trace(report)
+    if "function" in report and (not isinstance(report["function"], str) or not report["function"]):
+        raise ValueError("Invalid probe function selector")
+    _validate_output(report)
     graph_fields = ("sites", "graph_digests") if report["schema"] == SCHEMA else ()
     for field in ("matching_probes", "instructions", *graph_fields):
         if not isinstance(report.get(field), dict) or not report[field]:
@@ -363,7 +565,11 @@ def compare_probes(actual, expected):
     validate_probes(actual)
     validate_probes(expected)
     generation = actual["generation"]
-    for field in ("schema", "function", "selection", "exit_code", "stdout", "stdout_hex"):
+    if actual["schema"] != expected["schema"]:
+        raise ProbeMismatch(generation, "schema")
+    if actual["schema"] == TRACE_SCHEMA:
+        return _compare_trace(actual, expected)
+    for field in ("function", "selection", "exit_code", "stdout", "stdout_hex"):
         if actual.get(field) != expected.get(field):
             raise ProbeMismatch(generation, field)
     fields = (("state", "matching_probes") if actual["schema"] == LINE_SCHEMA else
@@ -379,8 +585,7 @@ def compare_probes(actual, expected):
                 b = {k: v for k, v in b.items() if k != "generation"}
             if _json(a) != _json(b):
                 if field == "matching_probes" and actual["schema"] == LINE_SCHEMA:
-                    x, y = a["locals"], b["locals"]
-                    for name in sorted(x.keys() | y.keys()):
-                        if name not in x or name not in y or _json(x[name]) != _json(y[name]):
-                            raise ProbeMismatch(generation, field, key, local=name)
+                    name = _difference(a["locals"], b["locals"])
+                    if name is not None:
+                        raise ProbeMismatch(generation, field, key, local=name)
                 raise ProbeMismatch(generation, field, key)

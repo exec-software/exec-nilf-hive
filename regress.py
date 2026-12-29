@@ -10,8 +10,9 @@ import sys
 
 from . import _rerun
 from .profile import _save
-from .regression import (LINE_SCHEMA, MAX_REPORT_BYTES, MAX_SITES, ProbeMismatch, _selection,
-                         capture_lines, capture_probes, compare_probes, validate_probes)
+from .regression import (LINE_SCHEMA, TRACE_SCHEMA, MAX_FRAMES, MAX_REPORT_BYTES, MAX_SITES,
+                         ProbeMismatch, _selection, _trace_target, capture_lines, capture_probes,
+                         capture_trace, compare_probes, validate_probes)
 from .session import LiveSession
 
 
@@ -58,6 +59,45 @@ def _reference(path):
     return report
 
 
+def _trace_options(parser, args):
+    if args.probe is None and args.hits is None and args.frames is None:
+        return None
+    if args.max_sites is not None or args.require_all:
+        parser.error("--max-sites and --require-all apply only to site sweeps")
+    if args.hits is None:
+        args.hits = 8
+    if args.frames is None:
+        args.frames = 1
+    if not 2 <= args.hits <= _rerun.MAX_PROBE_HITS or not 1 <= args.frames <= MAX_FRAMES:
+        parser.error(f"expected --hits 2..{_rerun.MAX_PROBE_HITS} and --frames 1..{MAX_FRAMES}")
+    if args.probe is not None:
+        source, function, number = args.probe
+        if not number.isascii() or not number.isdecimal() or len(number) > 10:
+            parser.error("expected a positive graph node ID")
+        return _trace_target(source, None, (function, int(number)))
+    if args.line and len(args.line) == 1:
+        return _trace_target(*args.line[0], None)
+    parser.error("a trace requires one --line FILE:N or --probe FILE FUNCTION ID")
+
+
+def _summary(report):
+    if report["schema"] == TRACE_SCHEMA:
+        rows = report["frames"]
+        visits = sum(row["probe_count"] for row in rows)
+        sampled = sum(len(row["hits"]) for row in rows)
+        field = "locals" if "line" in report["target"] else "values"
+        return dict(schema="nil.trace-summary.v1", frames=len(rows), visits=visits,
+                    sampled_hits=sampled, omitted_hits=visits - sampled,
+                    visible_values=sum(len(hit[field]) for row in rows for hit in row["hits"]),
+                    instructions=sum(row["instructions"] for row in rows))
+    lines = report["schema"] == LINE_SCHEMA
+    probes = report["matching_probes"]
+    field = "locals" if lines else "values"
+    return dict(schema="nil.lines-summary.v1" if lines else "nil.probes-summary.v1",
+                probes=len(probes), visible_values=sum(len(p[field]) for p in probes.values()),
+                instructions=sum(report["instructions"].values()))
+
+
 def main(argv=None, *, sdk=None, prog=None):
     parser = _Parser(prog=prog, description=__doc__, allow_abbrev=False,
                      epilog="Pass guest arguments after --. Each replay repeats external effects. "
@@ -69,15 +109,19 @@ def main(argv=None, *, sdk=None, prog=None):
     parser.add_argument("-I", dest="includes", metavar="DIR", type=Path, action="append",
                         default=[], help="add an import directory for a direct entry")
     parser.add_argument("--state", action="append", default=[], metavar="NAME",
-                        help="restore this mutable global after warmup before each replay (repeatable)")
+                        help="restore a mutable global before each sweep replay or at trace start (repeatable)")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--lines", action="store_true", help="compare executed Ny and Matrix lines and checkpoint state")
     scope.add_argument("--line", metavar="FILE:N", type=_line, action="append",
                        help="compare one entry-relative source line (repeatable, one-based)")
     scope.add_argument("--function", metavar="NAME", help="probe a single function name across graph files")
+    scope.add_argument("--probe", nargs=3, metavar=("FILE", "FUNCTION", "ID"),
+                       help="trace one graph node at an entry-relative path")
+    parser.add_argument("--hits", type=int, help="retain the first 2..128 visits per frame at one site (default 8 in traces)")
+    parser.add_argument("--frames", type=int, help="trace one site for 1..120 consecutive runs after warmup")
     parser.add_argument("--probe-limit", type=int,
                         help="bound on upstream nodes and edges per site (default 32)")
-    parser.add_argument("--max-sites", type=int, default=128,
+    parser.add_argument("--max-sites", type=int,
                         help="reject a larger capture instead of sampling (default 128)")
     parser.add_argument("--timeout", type=float, default=30, help="seconds per live operation (default 30)")
     parser.add_argument("--require-all", action="store_true",
@@ -102,11 +146,14 @@ def main(argv=None, *, sdk=None, prog=None):
         parser.error("--probe-limit and --require-all apply only to graph probes")
     if args.probe_limit is not None and not 1 <= args.probe_limit <= _rerun.MAX_PROBE_LIMIT:
         parser.error(f"--probe-limit must be between 1 and {_rerun.MAX_PROBE_LIMIT}")
-    if not 1 <= args.max_sites <= MAX_SITES:
+    if args.max_sites is not None and not 1 <= args.max_sites <= MAX_SITES:
         parser.error(f"--max-sites must be between 1 and {MAX_SITES}")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive and finite")
     try:
+        trace = _trace_options(parser, args)
+        if args.max_sites is None:
+            args.max_sites = 128
         selection = _selection(args.line, args.max_sites)
         if args.state:
             _rerun.inspect(0, 0, args.state)
@@ -116,9 +163,16 @@ def main(argv=None, *, sdk=None, prog=None):
     try:
         # Check the saved data before running even the warmup frame.
         reference = _reference(args.against) if args.against else None
-        if reference and (reference["schema"] == LINE_SCHEMA) != line_mode:
+        if reference and (reference["schema"] == TRACE_SCHEMA) != (trace is not None):
+            parser.error("choose the same trace or sweep mode as the reference")
+        if reference and trace:
+            if (trace != reference["target"] or reference["hit_limit"] != args.hits
+                    or len(reference["frames"]) != args.frames
+                    or set(args.state) != reference["frames"][0]["state"].keys()):
+                parser.error("use the same trace target, --frames, --hits and --state as the reference")
+        elif reference and (reference["schema"] == LINE_SCHEMA) != line_mode:
             parser.error("choose the same graph or line mode as the reference")
-        if reference and line_mode:
+        elif reference and line_mode:
             if reference["selection"] != selection:
                 parser.error("use the same --lines or --line selection as the reference")
             if set(args.state) != reference["state"].keys():
@@ -128,10 +182,14 @@ def main(argv=None, *, sdk=None, prog=None):
         with LiveSession(args.entry, project=args.project, djinn=args.djinn, includes=args.includes, sdk=sdk,
                          args=argv[cut + 1:], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          wait_for_fix=False, profile="counts", stdout_limit=_rerun.MAX_STDOUT,
-                         probe_limit=args.probe_limit or 32) as vm:
+                         probe_limit=args.probe_limit or 32, probe_hits=args.hits or 1) as vm:
             vm.wait(timeout=args.timeout)
             mark = vm.checkpoint(*args.state, timeout=args.timeout) if args.state else None
-            if line_mode:
+            if trace:
+                probe = (trace["function"], trace["id"]) if "id" in trace else None
+                result = capture_trace(vm, mark, source=trace["file"], line=trace.get("line"),
+                                       probe=probe, frames=args.frames, timeout=args.timeout)
+            elif line_mode:
                 result = capture_lines(vm, mark, lines=args.line, max_sites=args.max_sites, timeout=args.timeout)
             else:
                 result = capture_probes(vm, mark, function=args.function, max_sites=args.max_sites,
@@ -141,12 +199,7 @@ def main(argv=None, *, sdk=None, prog=None):
         if args.save:
             _save(args.save, result)
         if not args.details:
-            probes = result["matching_probes"]
-            field = "locals" if line_mode else "values"
-            schema = "nil.lines-summary.v1" if line_mode else "nil.probes-summary.v1"
-            result = dict(schema=schema, probes=len(probes),
-                          visible_values=sum(len(p[field]) for p in probes.values()),
-                          instructions=sum(result["instructions"].values()))
+            result = _summary(result)
             if reference is not None:
                 result["matched"] = True
         # ASCII JSON plus one newline must fit the next --against read.
@@ -156,8 +209,9 @@ def main(argv=None, *, sdk=None, prog=None):
         print(line)
     except ProbeMismatch as error:
         diagnostic = {"error": str(error), "field": error.field, "site": error.site}
-        if error.local is not None:
-            diagnostic["local"] = error.local
+        for name in ("frame", "hit", "local"):
+            if getattr(error, name) is not None:
+                diagnostic[name] = getattr(error, name)
         print(json.dumps(diagnostic), file=sys.stderr)
         return 1
     except (KeyError, OSError, OverflowError, RuntimeError, TypeError, ValueError) as error:

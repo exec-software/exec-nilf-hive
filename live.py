@@ -488,6 +488,8 @@ def _watch(project, emit, argv, cancelled, requests):
         mode = []
         if project.args.profile:
             mode = ["--live-profile-counts" if project.args.profile == "counts" else "--live-profile"]
+        if project.args.probe_hits > 1:
+            mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
         vm = subprocess.Popen([project.interpreter, "--no-ai", *mode, "--live-fd",
                                str(child.fileno()), project.target, "--", *argv],
@@ -537,6 +539,9 @@ def _watch(project, emit, argv, cancelled, requests):
                             frame.consume(event)
                             continue
                         if kind == "ready":
+                            hits = event.get("probe_hits", 1)
+                            if type(hits) is not int or hits != project.args.probe_hits:
+                                raise ValueError("interpreter did not confirm the requested probe_hits")
                             if requests.peer is not None:
                                 event["probe_limit"] = project.args.probe_limit
                                 if project.args.profile:
@@ -690,6 +695,7 @@ def main(argv=None):
     args = parser.parse_args(argv[:split])
     args.stdout_limit = _session_limit(parser, args, "stdout", _rerun.MAX_STDOUT)
     args.probe_limit = _session_limit(parser, args, "probe", _rerun.MAX_PROBE_LIMIT, args.limit)
+    args.probe_hits = _session_limit(parser, args, "probe_hits", _rerun.MAX_PROBE_HITS, 1)
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:
