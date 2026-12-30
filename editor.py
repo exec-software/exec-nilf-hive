@@ -145,6 +145,7 @@ class Source:
             raise ValueError(run.stderr.decode("utf-8", "replace"))
         self._nodes = json.loads(run.stdout)["nodes"]
         self._functions = {}
+        self._graph_declarations = {}
         self._parameters = {}
         self._region_exits = {}
         self._incoming = {}
@@ -157,6 +158,15 @@ class Source:
             # parent region's effect, not the final instruction of its last arm.
             while parents and parents[-1]["end"] <= span["offset"]:
                 parents.pop()
+            # Methods and local functions reuse function_decl. A top-level
+            # graph may sit directly in the file or inside an annotation
+            # wrapper. Keep the wrapper outside the editable range.
+            if (span["name"] == "graph" and parents
+                    and parents[-1]["name"] == "function_decl"
+                    and (len(parents) == 1 or
+                         (len(parents) == 2 and parents[0]["name"] == "decorated_decl"))):
+                owner = parents[-1]
+                self._graph_declarations[_function_name(self._data, owner)] = (owner, span)
             if span["name"] == "g_region":
                 last_effect[span["offset"]] = parents[-1]["effect"]
                 self._region_exits.setdefault(parents[-1]["offset"], []).append(None)
@@ -192,6 +202,44 @@ class Source:
         if len(found) != 1:
             raise KeyError(f"expected one function named {name!r}, found {len(found)}")
         return found[0]
+
+    def _graph_spans(self, function):
+        self._graph(function)  # Never guess between duplicate declarations.
+        if function not in self._graph_declarations:
+            raise ValueError(f"expected a top-level graph function named {function!r}")
+        return self._graph_declarations[function]
+
+    def graph_declaration(self, function):
+        """Return a complete graph function without its outer annotations."""
+        owner, _ = self._graph_spans(function)
+        return self._data[owner["offset"]:owner["end"]]
+
+    def replace_graph(self, function, declaration):
+        """Replace one graph with a bare function declaration, keeping its interface.
+
+        The signature, proofs and attached tests must match byte for byte.
+        Outer annotations and every other declaration stay in the snapshot.
+        The new body supplies its own node IDs. Nothing is saved automatically.
+        """
+        owner, body = self._graph_spans(function)
+        if not isinstance(declaration, (bytes, bytearray, memoryview)) and not hasattr(
+                declaration, "__bytes__"):
+            raise TypeError("expected graph declaration bytes or a graph builder")
+        data = bytes(declaration)
+        start, end = owner["offset"], owner["end"]
+
+        def validate(candidate):
+            # Index in module context so a graph may still refer to its state.
+            # The exact new span excludes extra declarations, even valid ones.
+            spans = candidate._graph_declarations.get(function)
+            if not spans or spans[0]["offset"] != start or spans[0]["end"] != start + len(data):
+                raise ValueError(f"expected one bare graph declaration for {function!r}")
+            new_owner, new_body = spans
+            if (candidate._data[start:new_body["offset"]] != self._data[start:body["offset"]]
+                    or candidate._data[new_body["end"]:new_owner["end"]] != self._data[body["end"]:end]):
+                raise ValueError(f"graph signature, proofs or tests differ for {function!r}")
+
+        return self._apply([(start, end, data)], validate=validate)
 
     def parameters(self, function):
         """Return source names in graph ID order. The first parameter has ID 1."""
@@ -699,7 +747,7 @@ class Source:
         item = children[index]
         return self._apply([(item["offset"], item["end"], emit(value))])
 
-    def _apply(self, edits):
+    def _apply(self, edits, *, validate=None):
         parts = []
         cursor = 0
         for start, end, replacement in sorted(edits):
@@ -712,6 +760,8 @@ class Source:
         candidate.__dict__.update(self.__dict__)
         candidate._data = b"".join(parts)
         candidate._index()
+        if validate is not None:
+            validate(candidate)
         candidate.check()
         return candidate
 

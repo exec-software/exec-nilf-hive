@@ -2,11 +2,15 @@ module author
 import nil.std.hive
 import snapshots
 
+@kernel(build_adjust)
+fn adjust(x: i32, k: i32) -> i32
+    return x * k + k
+end fn
+
 @signature(layout)
 @kernel(build_cost)
 fn cost(x: i32) -> i32
-    let k = 2
-    return x * k + k
+    return adjust(x, 2)
 end fn
 
 fn main() -> i32
