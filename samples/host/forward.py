@@ -1,4 +1,5 @@
 """Find a changed Ny argument behind a Hivemind wrapper in one live VM."""
+import argparse
 import json
 from pathlib import Path
 
@@ -10,14 +11,23 @@ def step(total: "i64", delta: "i64") -> "i64":
     return call("accumulator::advance", total, delta)
 
 
-def main():
+@fn(name="step", public=True)
+def added(total: "i64", bias: "i64", delta: "i64") -> "i64":
+    return call("accumulator::advance", total + bias, delta)
+
+
+def main(arithmetic=False):
     here = Path(__file__).resolve().parent
     host = (here / "loop.ny").read_bytes().replace(b"import accumulator", b"import relay")
     host = host.replace(b"accumulator::advance", b"relay::step")
-    files = {"loop.ny": host, "relay.hvb": unit(module("relay"), link("accumulator"), step),
+    if arithmetic:
+        # Move the addition into the helper so the observed value alone
+        # cannot distinguish a new total from a new bias.
+        host = host.replace(b"total + bias, 1", b"total, bias, 1")
+    files = {"loop.ny": host, "relay.hvb": unit(module("relay"), link("accumulator"), added if arithmetic else step),
              "accumulator.hvb": (here / "accumulator.hvb").read_bytes()}
     with LiveBuffer("loop.ny", files, profile="counts", probe_stream=True, stdout_limit=32,
-                    probe_caller=True, caller_depth=2) as live:
+                    probe_caller=True, caller_depth=2, probe_arithmetic=arithmetic) as live:
         first = live.wait()
         vm = live.vm
         mark = vm.checkpoint("total")
@@ -27,6 +37,10 @@ def main():
         change, = result["differences"]
         why = change["explanation"]
         origin, = why["origins"]
+        if arithmetic:
+            origin, = origin["operands"]
+            if origin["path"] != [2, 4] or origin["kind"] != "value_changed":
+                raise RuntimeError("Expected only bias to change in the addition")
         if ((change["frame"], change["hit"], change["field"]) != (2, 3, "values")
                 or why["status"] != "traced" or why["caller"]["function"] != "step"
                 or origin["upstream"] != [dict(caller=dict(file="loop.ny", line=9))]):
@@ -38,4 +52,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arithmetic", action="store_true", help="trace the bias through the addition in step")
+    main(parser.parse_args().arithmetic)

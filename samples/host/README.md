@@ -74,3 +74,9 @@ visit three, the outer Ny line in `upstream` identifies the call that
 supplied the changed value. The program prints the same totals and
 the example checks all 15 visits again after restoring the loop.
 See [nested callers](../../README.md#follow-a-forwarded-argument).
+
+Run `python3 forward.py --arithmetic` to use an addition in the
+wrapper. Its two inputs are visible at the same call. Only parameter
+2 changes on the differing visit. Look for `path` equal to `[2, 4]`
+inside `operands`, then follow `upstream` to line 9 in the Ny loop.
+See [arithmetic tracing](../../README.md#trace-arithmetic-in-a-caller).

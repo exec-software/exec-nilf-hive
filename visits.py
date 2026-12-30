@@ -5,7 +5,7 @@ import base64
 import hashlib
 import re
 
-from . import _rerun
+from . import _rerun, arithmetic
 from .causes import Callers, decode_callers, topology, validate_callers, validate_paths
 from .regression import (MAX_FRAMES, MAX_REPORT_BYTES, _check_line, _frame, _json,
                          _state, _trace_key, _trace_setup, _trace_shape, _trace_target)
@@ -13,7 +13,8 @@ from .regression import (MAX_FRAMES, MAX_REPORT_BYTES, _check_line, _frame, _jso
 VISIT_SCHEMA = "nil.visits.v1"
 CALLER_SCHEMA = "nil.visits.v2"
 PATH_SCHEMA = "nil.visits.v3"
-EXPLAINED_SCHEMAS = (CALLER_SCHEMA, PATH_SCHEMA)
+ARITHMETIC_SCHEMA = "nil.visits.v4"
+EXPLAINED_SCHEMAS = (CALLER_SCHEMA, PATH_SCHEMA, ARITHMETIC_SCHEMA)
 VISIT_SCHEMAS = (VISIT_SCHEMA, *EXPLAINED_SCHEMAS)
 MAX_DIFFERENCES = 128
 # Empty bytes are never a JSON value. A missing local differs from a visible null.
@@ -46,7 +47,13 @@ def _row_size(row):
     # Base64 needs no JSON escaping. Measure the record without copying a
     # frame's worth of fingerprints into another large temporary string.
     columns = row["columns"]
-    return len(_json(dict(row, columns=dict.fromkeys(columns, "")))) + sum(map(len, columns.values()))
+    skeleton = dict(row, columns=dict.fromkeys(columns, ""))
+    size = sum(map(len, columns.values()))
+    for name in ("arithmetic", "numbers"):
+        if name in row:
+            size += len(row[name])
+            skeleton[name] = ""
+    return len(_json(skeleton)) + size
 
 
 def validate_visits(report):
@@ -63,16 +70,22 @@ def validate_visits(report):
         raise ValueError("Invalid visit target")
     keys = {"schema", "generation", "target", "frames"}
     explained = report["schema"] in EXPLAINED_SCHEMAS
+    calculations = report["schema"] == ARITHMETIC_SCHEMA
     row_keys = {"probe_count", "columns", "state", "instructions", "exit_code", "stdout"}
     if explained:
         if probe is None or not _fingerprint(report.get("topology")):
             raise ValueError("Expected graph topology for explained visits")
         validate_callers(report.get("caller_table"))
         codebook = report["caller_table"]
-        if report["schema"] == PATH_SCHEMA:
+        if report["schema"] == PATH_SCHEMA or calculations:
             validate_paths(report.get("caller_paths"), report.get("caller_depth"), codebook)
             codebook = report["caller_paths"]
             keys.update(("caller_depth", "caller_paths"))
+        if calculations:
+            arithmetic.validate_table(report)
+            widths = arithmetic.widths(report)
+            keys.add("calculation_table")
+            row_keys.update(("numbers", "number_count", "arithmetic"))
         used_callers = set()
         keys.update(("caller_table", "topology"))
         row_keys.add("callers")
@@ -94,7 +107,9 @@ def validate_visits(report):
                 or not isinstance(row["state"], dict) or not all(map(_fingerprint, row["state"].values()))):
             raise ValueError(f"Invalid visit frame {index + 1}")
         if explained:
-            decode_callers(row, codebook, used_callers)
+            codes = decode_callers(row, codebook, used_callers)
+            if calculations:
+                arithmetic.validate_frame(widths, row, codes)
         if names is None:
             names = row["state"].keys()
             if names:
@@ -156,7 +171,11 @@ class _Differences:
                 # a visible producer changed its value on a common path.
                 common = {name for name in changed if name in values and name in columns
                           and columns[name][offset:offset + _WIDTH] != _ABSENT}
-                explanation = callers.explain(event, common)
+                pairs = None
+                if callers.replay:
+                    pairs = {name: (columns[name][offset:offset + _WIDTH].hex(), _digest(values[name]).hex())
+                             for name in common}
+                explanation = callers.explain(event, common, pairs)
                 if common != changed and explanation["status"] == "traced":
                     explanation["status"] = "partial"
             self.add(frame, field, hit, changed, values, explanation)
@@ -180,6 +199,7 @@ def capture_visits(vm, checkpoint=None, *, source, line=None, probe=None, frames
     Select an entry-relative source with line=N or probe=(function, id).
     Enable probe_caller=True on the session for graph explanations on comparison.
     Add caller_depth=2..8 to follow unchanged forwarded parameters across calls.
+    Add probe_arithmetic=True at depth 2..8 to compare observed calculation inputs.
     A checkpoint applies once at the start. Later frames carry state forward.
     The reference contains names and deterministic fingerprints. Keep it private.
     """
@@ -216,14 +236,18 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             raise ValueError("Use the same probe_caller setting as the visit reference")
         if vm.caller_depth != reference.get("caller_depth", 1):
             raise ValueError("Use the same caller_depth as the visit reference")
-    callers = Callers(reference, vm.caller_depth) if vm.probe_caller else None
+        if vm.probe_arithmetic != (reference["schema"] == ARITHMETIC_SCHEMA):
+            raise ValueError("Use the same probe_arithmetic setting as the visit reference")
+    callers = Callers(reference, vm.caller_depth, calculations=vm.probe_arithmetic) if vm.probe_caller else None
+    recording = callers.recording if callers else None
     path = str(location["source"])
     key = _trace_key(target)
     field = "locals" if "line" in target else "values"
     start, generation = vm.run, vm.generation
     report = dict(schema=CALLER_SCHEMA if callers else VISIT_SCHEMA, generation=generation, target=target, frames=[])
     if vm.caller_depth > 1:
-        report.update(schema=PATH_SCHEMA, caller_depth=vm.caller_depth)
+        report.update(schema=ARITHMETIC_SCHEMA if vm.probe_arithmetic else PATH_SCHEMA,
+                      caller_depth=vm.caller_depth)
     remaining = MAX_REPORT_BYTES - len(_json(report)) - 1
     counts = []
     instructions = 0
@@ -249,9 +273,12 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
                 raise RuntimeError(f"Graph slice changed during trace at {key}")
         hit, values = event["hit"], event[field]
         if callers is not None:
-            callers.observe(event)
+            callers.observe(event, remaining)
         if reference is None:
-            _append(columns, hit, values, remaining - (callers.size if callers else 0))
+            available = remaining - (callers.size if callers else 0)
+            if recording:
+                available -= recording.pending() + len(callers.table) * 3
+            _append(columns, hit, values, available)
         elif hit > expected["probe_count"]:
             diff.add(index, "added", hit, values.keys(), values)
         else:
@@ -281,6 +308,8 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
         if reference is None:
             if callers is not None:
                 row["callers"] = callers.encoded()
+            if recording:
+                recording.finish(row)
             row["columns"] = {name: base64.b64encode(data).decode("ascii")
                               for name, data in sorted(columns.items())}
             remaining -= _row_size(row) + (index > 1)
@@ -303,6 +332,9 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             report["caller_table"] = callers.table
             if vm.caller_depth > 1:
                 report["caller_paths"] = callers.paths
+            if recording:
+                report["calculation_table"] = [recording.table.get(i + 1, []) for i in range(len(callers.table))]
+                remaining -= recording.size + max(0, len(callers.table) * 3 - 1)
             if remaining < callers.size:
                 raise ValueError("Visit reference exceeds 64 MiB")
         return report

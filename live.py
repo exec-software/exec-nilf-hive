@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -27,7 +28,7 @@ from contextlib import ExitStack
 from . import _rerun
 from .profile import _Frame, _Sources, rank
 from .editor import Rejected, Source, _sdk_root
-from .session import MAX_CALLER_DEPTH, _confirmed_depth, _valid_chain
+from .session import MAX_CALLER_DEPTH, _confirmed_arithmetic, _confirmed_depth, _valid_chain
 
 _LIMIT = 128 * 1024 * 1024
 _VM_EVENT_LIMIT = 512 * 1024
@@ -249,12 +250,31 @@ def _caller(site, sources):
     return None
 
 
-def _resolve_callers(event, sources, depth, sent):
+def _take_numbers(event, raw):
+    """Consume the VM-only bindings, including any unresolved suffix."""
+    numbers = event.pop("caller_numbers", None)
+    if not isinstance(numbers, list) or len(numbers) != len(raw) - 1:
+        raise ValueError("invalid intermediate caller count")
+    for location, row in zip(raw, numbers):
+        if (not isinstance(row, dict) or len(row) > 64
+                or (row and not location["file"].endswith(".hvb"))):
+            raise ValueError("invalid intermediate caller bindings")
+        for name, value in row.items():
+            if (not isinstance(name, str) or "\0" in name or not 1 <= len(name.encode()) <= 128
+                    or not (type(value) is int and -(1 << 63) <= value < 1 << 63
+                            or type(value) is float and math.isfinite(value))):
+                raise ValueError("invalid intermediate caller number")
+    return numbers
+
+
+def _resolve_callers(event, sources, depth, sent, plans=None):
     """Resolve a contiguous prefix and send each graph binding once per run."""
     raw = [event["caller"], *event.get("ancestors", ())]
     # Validate even the suffix that may be discarded at an unsupported frame.
     if sum(map(_location_bytes, raw)) > 16384:
         raise ValueError("interpreter probe caller paths exceed 16 KiB")
+    if plans is not None:
+        numbers = _take_numbers(event, raw)
     event["caller"] = None
     if depth > 1:
         event["ancestors"] = []
@@ -283,6 +303,20 @@ def _resolve_callers(event, sources, depth, sent):
                 event.setdefault("_ancestor_inputs", {})[str(i - 1)] = inputs
             else:
                 event["_caller_inputs"] = inputs
+    if plans is not None:
+        from .arithmetic import observe, plan
+        # Only intermediate sites have both a computation and a verified
+        # outer caller. Cache graph structure, never the activation's values.
+        rows = event["_arithmetic"] = []
+        sites = [event["caller"], *event["ancestors"]]
+        for location, site, values in zip(raw, sites[:-1], numbers):
+            if "id" not in site:
+                rows.append([])
+                continue
+            key = (location["file"], location["line"])
+            if key not in plans:
+                plans[key] = plan(sources.graphs[location["file"]], site)
+            rows.append(observe(plans[key], values))
 
 
 def _focused(event, focus):
@@ -562,6 +596,8 @@ def _watch(project, emit, argv, cancelled, requests):
                 mode.append("--live-probe-caller")
                 if project.args.caller_depth > 1:
                     mode.extend(["--live-caller-depth", str(project.args.caller_depth)])
+                if project.args.probe_arithmetic:
+                    mode.append("--live-probe-arithmetic")
         elif project.args.probe_hits > 1:
             mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
@@ -605,6 +641,9 @@ def _watch(project, emit, argv, cancelled, requests):
                         buf = rest
                         event = json.loads(line)
                         kind = event["event"]
+                        if ("_arithmetic" in event or
+                                ("caller_numbers" in event) != (kind == "probe" and project.args.probe_arithmetic)):
+                            raise ValueError("unexpected or missing interpreter arithmetic evidence")
                         generation = event["generation"]
                         run = event.get("run", 0)
                         if kind in ("profile_chunk", "profile_end"):
@@ -619,6 +658,8 @@ def _watch(project, emit, argv, cancelled, requests):
                                 raise ValueError("interpreter did not confirm the requested probe_caller")
                             if not _confirmed_depth(event, project.args.caller_depth):
                                 raise ValueError("interpreter did not confirm the requested caller_depth")
+                            if not _confirmed_arithmetic(event, project.args.probe_arithmetic):
+                                raise ValueError("interpreter did not confirm the requested probe_arithmetic")
                             hits = event.get("probe_hits", 1)
                             if type(hits) is not int or hits != project.args.probe_hits:
                                 raise ValueError("interpreter did not confirm the requested probe_hits")
@@ -654,6 +695,7 @@ def _watch(project, emit, argv, cancelled, requests):
                         if kind in ("ready", "applied", "rerun"):
                             waiting = False
                             sent_callers = {}
+                            plans = {} if project.args.probe_arithmetic else None
                         elif kind == "waiting":
                             waiting = True
                         builds.observe(event)
@@ -676,7 +718,7 @@ def _watch(project, emit, argv, cancelled, requests):
                                     or "_caller_inputs" in event or "_ancestor_inputs" in event):
                                 raise ValueError("unexpected interpreter probe caller chain")
                             if project.args.probe_caller:
-                                _resolve_callers(event, sources, project.args.caller_depth, sent_callers)
+                                _resolve_callers(event, sources, project.args.caller_depth, sent_callers, plans)
                             _focused(event, bound[2])
                         emit(event)
                 if writes:
@@ -797,6 +839,10 @@ def main(argv=None):
     args.caller_depth = _session_limit(parser, args, "caller_depth", MAX_CALLER_DEPTH, 1)
     if args.caller_depth > 1 and not args.probe_caller:
         parser.error("caller_depth above one requires probe_caller")
+    arithmetic = os.environ.pop("NIL_HIVE_PROBE_ARITHMETIC", None)
+    args.probe_arithmetic = args.events_fd is not None and arithmetic is not None
+    if args.probe_arithmetic and (arithmetic != "1" or args.caller_depth < 2):
+        parser.error("probe_arithmetic requires caller_depth above one")
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:
