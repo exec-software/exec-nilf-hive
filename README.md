@@ -1244,6 +1244,19 @@ If the source fails to compile, the current generation stays active. Save
 the repair to try again. By default, an invalid initial program
 exits with a diagnostic. Add `--wait-for-fix` to wait for the first valid save. Press Ctrl+C to stop.
 
+For a preview that runs tests separately, use
+`python3 -m hive.live demo.hvb --production` or pass `production=True` to
+`LiveSession` or `LiveBuffer`. The watcher gets the debug image and all
+consumed file digests from one checked production compile per successful
+build. It verifies the files before applying the image. A compiler error
+still triggers analysis for source diagnostics and repair watches.
+
+Production builds omit test bodies from type checking. Leave this option
+off to check tests during each edit. The setting applies to Ny, Matrix
+and Hivemind and works with `LiveSession(project=".", production=True)`
+through Djinn. Use a matching compiler and SDK. The watcher rejects an
+incomplete report. Individual graph editors still check their candidates.
+
 For a short program, a normal return parks the VM. The next accepted update
 re-enters `main` with fresh locals and the existing globals. Initializers run
 once. Normal return still closes invocation resources. A program without
