@@ -131,6 +131,18 @@ def call(name, *args):
     return Expr(node(0x29, emit(target), *map(emit, args)))
 
 
+def close_over(captures, params, return_type, *body):
+    """Capture local values now for a typed, non-escaping NIL callable."""
+    args = [node(0x13, field(name), field(kind)) for name, kind in params]
+    function = Expr(node(0x37, *args, field(return_type), block(*body)))
+    return call("close_over", *map(ref, captures), function)
+
+
+def managed(value, release):
+    """Use as the initializer of an immutable local with lexical cleanup."""
+    return call("managed", value, ref(release))
+
+
 def link(module):
     return node(0x15, field(module.replace(".", "::")))
 

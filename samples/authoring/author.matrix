@@ -1,0 +1,18 @@
+book author
+read nil.std.hive
+read snapshots
+
+note signature with layout
+cost receives x as override integer returns override integer begin paragraph
+    give x times 2 plus 2
+end paragraph
+
+main returns override integer begin paragraph
+    value graph is hive_graph with "relay", "cost", (layout_names with nothing)
+    value x is hive_param with graph, 0
+    value k is hive_int with graph, 2
+    value output is x times k plus k
+    say layout with nothing
+    say cost with 5
+    give snapshots::save with output, k
+end paragraph

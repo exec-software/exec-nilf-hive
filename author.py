@@ -147,6 +147,7 @@ def asm(target, template, *inputs, output=None):
 def show(value): current().print(value)
 def check(value): current().check(value)
 def cell(value): return ref(current().cell(value))
+def managed(value, release): return current().managed(value, release)
 def attempt(body, handlers=(), cleanup=None): current().attempt(body, handlers, cleanup)
 def raise_(fault): current().raise_(fault)
 def rethrow(): current().rethrow()

@@ -9,7 +9,7 @@ import math
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass
-from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
+from inspect import isasyncgenfunction, iscoroutine, iscoroutinefunction, isgeneratorfunction
 from pathlib import Path
 from struct import pack
 
@@ -580,27 +580,21 @@ class Graph:
         return _Span(self._span(start, stop, step, hoist_literals, guard))
 
     @contextmanager
-    def _span(self, start, stop, step, hoist_literals, guard):
-        # An interrupted host block must not leave a counter, a hoisted
-        # constant or a return marker in the enclosing graph. Retire IDs
-        # permanently so a leaked handle cannot alias a later instruction.
+    def _transaction(self):
+        # Keep the cursor monotonic so an aborted block cannot leave a
+        # handle aliasing an instruction added by a later recovery.
+        breaks = self._loop_breaks.copy()
+        done, exits = self._done, self._exits
         first, offset, effect = self._next, len(self._records), self._effect
         returns = self._returns_value, self._returns_void
         if self._loop_literals is not None:
             prefix, pool = self._loop_literals
             mark = len(prefix)
         try:
-            cursor = self.cell(start)
-            with self._loop(hoist_literals):
-                index = cursor.read()
-                self.break_if(index >= stop if step > 0 else index <= stop)
-                yield index
-                if not (self._done or self._exits):
-                    following = index + step
-                    if guard:
-                        self.break_if(following <= index if step > 0 else following >= index)
-                    cursor.store(following)
+            yield
         except BaseException:
+            self._loop_breaks[:] = breaks
+            self._done, self._exits = done, exits
             del self._records[offset:]
             self._effect = effect
             self._returns_value, self._returns_void = returns
@@ -615,6 +609,45 @@ class Graph:
                 for key in [k for k, v in pool.items() if v >= first]:
                     del pool[key]
             raise
+
+    @contextmanager
+    def managed(self, value, release):
+        """Bind an acquired value and trace its cleanup on every NIL exit."""
+        if (not callable(release) or iscoroutinefunction(release) or isgeneratorfunction(release)
+                or isasyncgenfunction(release)):
+            raise TypeError("managed requires a synchronous cleanup function")
+        with self._transaction():
+            resource = value if isinstance(value, Value) else self(value)
+            self._use(resource)
+            with self._region_state():
+                yield resource
+                protected = node(OP["g_region"], self._records)
+                exits = bool(self._done or self._exits)
+
+            def cleanup():
+                result = release(resource)
+                if iscoroutine(result):
+                    result.close()
+                if result is not None and not isinstance(result, Value):
+                    raise TypeError("managed cleanup must trace synchronous NIL operations")
+
+            final, cleanup_exits = self._region(cleanup)
+            self._emit("g_attempt", protected, uint(0), final, effect=True, value=False)
+            self._exits |= exits or cleanup_exits
+
+    @contextmanager
+    def _span(self, start, stop, step, hoist_literals, guard):
+        with self._transaction():
+            cursor = self.cell(start)
+            with self._loop(hoist_literals):
+                index = cursor.read()
+                self.break_if(index >= stop if step > 0 else index <= stop)
+                yield index
+                if not (self._done or self._exits):
+                    following = index + step
+                    if guard:
+                        self.break_if(following <= index if step > 0 else following >= index)
+                    cursor.store(following)
 
     def break_if(self, test):
         if not self._loop_breaks:
