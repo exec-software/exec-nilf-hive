@@ -121,6 +121,45 @@ Here `sdk` is a path to the installed NIL SDK. Use a new destination
 for each freeze. Use `live.push("demo.hvb", another_pad)` to replace
 the code in the same VM. An unfinished block cannot enter the buffer.
 
+### Counted loops
+
+Use `span` inside a graph to run a counted loop in NIL. Both forms
+trace the body once, even for an empty range. A Python `for` over
+`range` instead emits a separate copy of its body per iteration.
+
+```python
+from hive import cell, fn, span
+
+@fn(public=True)
+def squares(rows):
+    total = cell(0)
+
+    @span(rows)
+    def row(i):
+        with span(i + 1, 0, -1) as j:
+            total.v = total.v + (2 * j - 1)
+
+    return total.v
+```
+
+Use `with span(stop) as i` for an inline body and `@span(start, stop)`
+to give the profiler a named helper. The raw builder accepts
+`with g.span(start, stop, step) as i`. Start defaults to zero and
+step to one. Supply signed i32 bounds, as literals or graph values,
+and a nonzero signed i32 literal step. Stop is exclusive in either
+direction. Use `break_if(test)` for an early exit and `ret(value)`
+to return from the NIL function.
+
+The index belongs to its loop body. Keep a result in an outer cell.
+Pass `hoist_literals=True` for the same literal placement as `@loop`.
+Use `current()(limit)` for a separately editable bound. This also
+retains the wrap check for multi-step loops whose limit may change.
+Regenerate the graph to change the step or its direction.
+
+Run [counted.py](samples/host/counted.py) with the SDK to call a
+Hivemind loop from Ny, compute each term in Matrix, edit the bound
+and restore it in one VM. See [ADR 0034](docs/adr/0034-counted-loops.md).
+
 ### Graph operations and control flow
 
 Use `@fn(share_literals=True)`, `scratchpad(share_literals=True)` or

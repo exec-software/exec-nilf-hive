@@ -167,6 +167,11 @@ def loop(body=None, *, hoist_literals=False):
     current().loop(body, hoist_literals=hoist_literals)
 
 
+def span(start, stop=None, step=1, *, hoist_literals=False):
+    """Use as @span(stop) or with span(start, stop, step) as i inside a graph."""
+    return current().span(start, stop, step, hoist_literals=hoist_literals)
+
+
 def break_if(test): current().break_if(test)
 def branch(test, yes, no=None): current().branch(test, yes, no)
 

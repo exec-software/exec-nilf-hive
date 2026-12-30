@@ -92,3 +92,9 @@ Run `python3 forward.py --chain` to pass the bias from slot 1 of
 records to the path `[1, 3]`. Then follow `upstream` back through
 call 4 in `step` to line 9 in the Ny loop. The example restores all
 15 visits in the same VM. See [completed call chains](../../README.md#trace-completed-call-chains).
+
+Run `python3 counted.py` to hot-edit a counted loop. Ny calls a
+Hivemind graph whose inner loop calls Matrix for consecutive odd
+numbers in descending order. Three squares sum to 14. Changing the
+outer bound to four gives 30. Restoring the original graph gives
+14 again with the same VM PID. See [counted loops](../../README.md#counted-loops).
