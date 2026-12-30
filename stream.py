@@ -335,11 +335,49 @@ class LiveBuffer:
     def push(self, name, value, *, timeout=120):
         return self.push_many({name: value}, timeout=timeout)
 
-    def push_many(self, changes, *, timeout=120):
-        """Send one coherent revision. Unchanged bytes do not trigger a frame."""
+    def _ready_to_push(self):
         self._observe()
         if self._pending or self.vm.done or self.vm._pending or self.vm._stopping:
             raise RuntimeError("wait for a live frame or a rejected revision before pushing")
+
+    def replace_graphs(self, changes, *, timeout=120):
+        """Check {path: {function: declaration}} and push one live revision."""
+        return self._push_graphs(changes, None, timeout)
+
+    def restore_graphs(self, snapshot, targets, *, timeout=120):
+        """Restore {path: [function, ...]} from history, keeping all other edits."""
+        return self._push_graphs(targets, self._version(snapshot), timeout)
+
+    def _push_graphs(self, changes, version, timeout):
+        self._ready_to_push()
+        if self._rejection:
+            raise RuntimeError("repair or restore the rejected draft before editing graphs")
+        if not isinstance(changes, Mapping):
+            raise TypeError("expected a mapping of project files")
+        if not changes:
+            raise ValueError("expected at least one graph file")
+        candidates = {}
+        for key, targets in changes.items():
+            name = self._known(key)
+            if name in candidates:
+                raise ValueError("duplicate project path")
+            current = self.source(name)
+            if version is not None:
+                if not isinstance(targets, (tuple, list)) or not all(
+                        isinstance(fn, str) for fn in targets):
+                    raise TypeError("expected a list or tuple of graph names")
+                if len(set(targets)) != len(targets):
+                    raise ValueError("duplicate graph name")
+                # Only borrow the selected declarations. Check them against the
+                # current module, imports and state, never the historical project.
+                previous = current._snapshot(version[name])
+                targets = {fn: previous.graph_declaration(fn) for fn in targets}
+            candidates[name] = bytes(current.replace_graphs(targets))
+        return self.push_many(candidates, timeout=timeout)
+
+    def push_many(self, changes, *, timeout=120):
+        """Send one coherent revision. Unchanged bytes do not trigger a frame."""
+        self._ready_to_push()
         if not isinstance(changes, Mapping):
             raise TypeError("expected a mapping of project files")
         draft, edited, keys = dict(self._draft), [], set()

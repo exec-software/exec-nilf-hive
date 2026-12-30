@@ -1,4 +1,4 @@
-"""Query or edit one graph record, with machine-readable output."""
+"""Query or edit graph sources with machine-readable output."""
 
 import argparse
 import json
@@ -26,6 +26,8 @@ def main():
     position.add_argument("--line", type=int, help="one-based NIL runtime or debugger location")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--diff", type=Path, metavar="OTHER", help="compare two graphs by function and node ID")
+    actions.add_argument("--copy-graphs", nargs="+", metavar=("SOURCE", "NAME"),
+                         help="copy named graph bodies from another .hvb module")
     actions.add_argument("--eager-calls", action="store_true",
                          help="find call results used only by one eager select arm")
     actions.add_argument("--find-int", type=int, metavar="INTEGER",
@@ -47,8 +49,15 @@ def main():
     publish.add_argument("--apply", action="store_true", help="publish the checked edit in place")
     args = parser.parse_args()
     editing = any(x is not None for x in (args.int, args.raw, args.call, args.binary, args.rewire))
+    copying = args.copy_graphs is not None
+    if copying:
+        donor, *names = args.copy_graphs
+        if not names or len(names) != len(set(names)):
+            parser.error("--copy-graphs needs a source and one or more distinct function names")
+        if args.function is not None:
+            parser.error("--copy-graphs selects functions after the source path")
     locating = args.offset is not None or args.line is not None
-    if locating and (editing or args.function is not None):
+    if locating and (editing or copying or args.function is not None):
         parser.error("a byte location takes the place of a function and ID for queries")
     if editing and args.id is None:
         parser.error("an edit needs a function and node ID")
@@ -62,12 +71,12 @@ def main():
         parser.error("--diff compares entire source files")
     if args.effects and not args.slice:
         parser.error("--effects requires --slice")
-    listing = not locating and args.id is None and args.diff is None and not args.slice
+    listing = not copying and not locating and args.id is None and args.diff is None and not args.slice
     if args.skip is not None and not listing:
         parser.error("--skip requires a module or function listing")
     if args.limit is not None and not (listing or args.slice or args.diff is not None):
         parser.error("--limit requires a listing, --slice or --diff")
-    if (args.apply or args.o is not None) and not editing:
+    if (args.apply or args.o is not None) and not (editing or copying):
         parser.error("publication requires an edit")
     node_query = not editing and (locating or args.id is not None)
     if args.origins is not None and not (node_query or args.eager_calls):
@@ -80,7 +89,11 @@ def main():
             if location is None:
                 raise ValueError("location is outside graph instructions")
             args.function, args.id = location["function"], location["node"]
-        if args.diff is not None:
+        if copying:
+            other = Source(donor)
+            source = source.replace_graphs({name: other.graph_declaration(name) for name in names})
+            result = {"graphs": names}
+        elif args.diff is not None:
             result = source.diff(Source(args.diff), limit=32 if args.limit is None else args.limit)
         elif args.eager_calls:
             result = source.eager_calls(args.function, limit=32 if args.limit is None else args.limit,
@@ -129,8 +142,8 @@ def main():
                 result["function"] = args.function
             if origins is not None:
                 result["origin"] = origins.locate(args.function, args.id)
-            if editing:
-                result["saved"] = str(source.save(args.o)) if args.apply or args.o else None
+        if editing or copying:
+            result["saved"] = str(source.save(args.o)) if args.apply or args.o else None
         print(json.dumps(result, separators=(",", ":")))
         return 0
     except Rejected as error:

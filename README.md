@@ -594,6 +594,24 @@ a candidate. Graph IDs belong to the replacement. Query them again before
 using a probe or changing an operand. Restore the previous generation
 through the live buffer or pass `original` to `replace_graph` again.
 
+Use `source.replace_graphs({"blend": palette, "atmosphere": sky})` to
+replace several declarations with one compiler check. The order of the
+mapping does not matter. Each declaration keeps its original interface.
+
+To prepare a profiling baseline from an older module, copy only the
+functions under comparison. The command prints JSON. It performs a dry
+run by default. Use `-o` for a new sibling source or `--apply` to replace
+the target after checking for intervening edits.
+
+```sh
+PYTHONPATH="$NIL_SDK/hive.zip" python3 -m hive current.hvb \
+  --copy-graphs previous.hvb motion stroke -o baseline.hvb
+```
+
+The first path supplies the module, imports and all other functions.
+Supply any needed include directories with `-I`. Only the named graph
+declarations come from the second path. Regenerate affected origin maps.
+
 `probe` compiles a fresh debug artifact and reads the VM immediately before
 the selected instruction. Probe a consumer to see a producer's result.
 The same API accepts `source="imported.ny", line=12` or a Matrix path.
@@ -1986,6 +2004,26 @@ Use `live.source("caption.hvb")` for checked edits and pass the result to
 an application boundary before pushing. End a one-shot program normally or
 use an explicit point in the event loop. A continuously running loop with no
 point can still be driven with `LiveSession.ui` after `ready`.
+
+To [edit several graphs together](docs/adr/0038-graph-batches.md), supply
+a mapping per module. In a live scene with two renderers, this changes
+the sky and palette together, then restores just the earlier palette.
+Here `sky` and `palette` are bare declarations or graph builders.
+
+```python
+before = live.wait()["generation"]
+files = ("main.hvb", "landscape.hvb")
+both = {"blend": palette, "atmosphere": sky}
+night = live.replace_graphs({name: both for name in files})
+warm = live.restore_graphs(before, {name: ["blend"] for name in files})
+live.freeze("warm-sky", snapshot=warm["generation"])
+```
+
+Only retained generations can supply declarations. Each changed body
+replaces the complete function body. All other edits and compatible VM
+state survive. A check failure in any file prevents the entire submission.
+A VM rejection still requires repairing the draft or calling `restore`.
+If the result is byte-identical, the current receipt is returned.
 
 The project file list is fixed at creation. Include any assets and project
 manifest to be exported. A batch must change a watched source. SDK files

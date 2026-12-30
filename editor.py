@@ -5,6 +5,7 @@ An edit returns a separate snapshot. Nothing is published on a failed check.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import islice
 import json
@@ -221,25 +222,47 @@ class Source:
         Outer annotations and every other declaration stay in the snapshot.
         The new body supplies its own node IDs. Nothing is saved automatically.
         """
-        owner, body = self._graph_spans(function)
-        if not isinstance(declaration, (bytes, bytearray, memoryview)) and not hasattr(
-                declaration, "__bytes__"):
-            raise TypeError("expected graph declaration bytes or a graph builder")
-        data = bytes(declaration)
-        start, end = owner["offset"], owner["end"]
+        return self.replace_graphs({function: declaration})
+
+    def replace_graphs(self, declarations):
+        """Replace named graphs together and check the complete module once.
+
+        Map each function name to one bare declaration or graph builder. Offsets
+        belong to this snapshot, so mapping order and body sizes are independent.
+        """
+        if not isinstance(declarations, Mapping):
+            raise TypeError("expected a mapping of function names to graph declarations")
+        if not declarations:
+            raise ValueError("expected at least one graph replacement")
+        edits = []
+        targets = {}
+        for function, declaration in declarations.items():
+            owner, body = self._graph_spans(function)
+            if not isinstance(declaration, (bytes, bytearray, memoryview)) and not hasattr(
+                    declaration, "__bytes__"):
+                raise TypeError("expected graph declaration bytes or a graph builder")
+            start, end = owner["offset"], owner["end"]
+            edits.append((start, end, bytes(declaration)))
+            targets[start] = function, body
+        edits.sort(key=lambda edit: edit[0])
 
         def validate(candidate):
-            # Index in module context so a graph may still refer to its state.
-            # The exact new span excludes extra declarations, even valid ones.
-            spans = candidate._graph_declarations.get(function)
-            if not spans or spans[0]["offset"] != start or spans[0]["end"] != start + len(data):
-                raise ValueError(f"expected one bare graph declaration for {function!r}")
-            new_owner, new_body = spans
-            if (candidate._data[start:new_body["offset"]] != self._data[start:body["offset"]]
-                    or candidate._data[new_body["end"]:new_owner["end"]] != self._data[body["end"]:end]):
-                raise ValueError(f"graph signature, proofs or tests differ for {function!r}")
+            # Each replacement must fill exactly its new span. Check the boundaries
+            # individually so one edit cannot supply declarations for another.
+            shift = 0
+            for start, end, data in edits:
+                function, body = targets[start]
+                spans = candidate._graph_declarations.get(function)
+                pos = start + shift
+                if not spans or spans[0]["offset"] != pos or spans[0]["end"] != pos + len(data):
+                    raise ValueError(f"expected one bare graph declaration for {function!r}")
+                owner, new_body = spans
+                if (candidate._data[pos:new_body["offset"]] != self._data[start:body["offset"]]
+                        or candidate._data[new_body["end"]:owner["end"]] != self._data[body["end"]:end]):
+                    raise ValueError(f"graph signature, proofs or tests differ for {function!r}")
+                shift += len(data) - (end - start)
 
-        return self._apply([(start, end, data)], validate=validate)
+        return self._apply(edits, validate=validate)
 
     def parameters(self, function):
         """Return source names in graph ID order. The first parameter has ID 1."""
@@ -747,6 +770,14 @@ class Source:
         item = children[index]
         return self._apply([(item["offset"], item["end"], emit(value))])
 
+    def _snapshot(self, data):
+        """Index immutable bytes in this module's context without publishing them."""
+        candidate = object.__new__(Source)
+        candidate.__dict__.update(self.__dict__)
+        candidate._data = data
+        candidate._index()
+        return candidate
+
     def _apply(self, edits, *, validate=None):
         parts = []
         cursor = 0
@@ -756,10 +787,7 @@ class Source:
             parts.extend((self._data[cursor:start], replacement))
             cursor = end
         parts.append(self._data[cursor:])
-        candidate = object.__new__(Source)
-        candidate.__dict__.update(self.__dict__)
-        candidate._data = b"".join(parts)
-        candidate._index()
+        candidate = self._snapshot(b"".join(parts))
         if validate is not None:
             validate(candidate)
         candidate.check()
