@@ -28,7 +28,7 @@ from contextlib import ExitStack
 from . import _rerun
 from .profile import _Frame, _Sources, rank
 from .editor import Rejected, Source, _sdk_root
-from .session import MAX_CALLER_DEPTH, _confirmed_arithmetic, _confirmed_depth, _valid_chain
+from .session import MAX_CALLER_DEPTH, _confirmed_depth, _confirmed_option, _valid_chain
 
 _LIMIT = 128 * 1024 * 1024
 _VM_EVENT_LIMIT = 512 * 1024
@@ -250,6 +250,19 @@ def _caller(site, sources):
     return None
 
 
+def _vm_lines(buf):
+    """Apply the byte limit to each record, even across coalesced reads."""
+    while True:
+        end = buf.find(b"\n")
+        if end > _VM_EVENT_LIMIT or (end < 0 and len(buf) > _VM_EVENT_LIMIT):
+            raise RuntimeError("oversized VM event")
+        if end < 0:
+            return
+        line = buf[:end]
+        del buf[:end + 1]
+        yield line
+
+
 def _take_numbers(event, raw):
     """Consume the VM-only bindings, including any unresolved suffix."""
     numbers = event.pop("caller_numbers", None)
@@ -315,8 +328,11 @@ def _resolve_callers(event, sources, depth, sent, plans=None):
                 continue
             key = (location["file"], location["line"])
             if key not in plans:
-                plans[key] = plan(sources.graphs[location["file"]], site)
+                plans[key] = plan(sources.graphs[location["file"]], site, completed="caller_returns" in event)
             rows.append(observe(plans[key], values))
+        if "caller_returns" in event:
+            from .returns import resolve
+            event["_returns"] = resolve(event.pop("caller_returns"), raw, sites, numbers, sources, plans)
 
 
 def _focused(event, focus):
@@ -598,6 +614,8 @@ def _watch(project, emit, argv, cancelled, requests):
                     mode.extend(["--live-caller-depth", str(project.args.caller_depth)])
                 if project.args.probe_arithmetic:
                     mode.append("--live-probe-arithmetic")
+                if project.args.probe_returns:
+                    mode.append("--live-probe-returns")
         elif project.args.probe_hits > 1:
             mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
@@ -634,16 +652,15 @@ def _watch(project, emit, argv, cancelled, requests):
                         break
                     buf.extend(part)
                     del part
-                    if len(buf) > _VM_EVENT_LIMIT:
-                        raise RuntimeError("oversized VM event")
-                    while b"\n" in buf:
-                        line, _, rest = buf.partition(b"\n")
-                        buf = rest
+                    for line in _vm_lines(buf):
                         event = json.loads(line)
                         kind = event["event"]
                         if ("_arithmetic" in event or
                                 ("caller_numbers" in event) != (kind == "probe" and project.args.probe_arithmetic)):
                             raise ValueError("unexpected or missing interpreter arithmetic evidence")
+                        if ("_returns" in event or
+                                ("caller_returns" in event) != (kind == "probe" and project.args.probe_returns)):
+                            raise ValueError("unexpected or missing interpreter return evidence")
                         generation = event["generation"]
                         run = event.get("run", 0)
                         if kind in ("profile_chunk", "profile_end"):
@@ -658,8 +675,9 @@ def _watch(project, emit, argv, cancelled, requests):
                                 raise ValueError("interpreter did not confirm the requested probe_caller")
                             if not _confirmed_depth(event, project.args.caller_depth):
                                 raise ValueError("interpreter did not confirm the requested caller_depth")
-                            if not _confirmed_arithmetic(event, project.args.probe_arithmetic):
-                                raise ValueError("interpreter did not confirm the requested probe_arithmetic")
+                            for name in ("probe_arithmetic", "probe_returns"):
+                                if not _confirmed_option(event, name, getattr(project.args, name)):
+                                    raise ValueError(f"interpreter did not confirm the requested {name}")
                             hits = event.get("probe_hits", 1)
                             if type(hits) is not int or hits != project.args.probe_hits:
                                 raise ValueError("interpreter did not confirm the requested probe_hits")
@@ -843,6 +861,10 @@ def main(argv=None):
     args.probe_arithmetic = args.events_fd is not None and arithmetic is not None
     if args.probe_arithmetic and (arithmetic != "1" or args.caller_depth < 2):
         parser.error("probe_arithmetic requires caller_depth above one")
+    returns = os.environ.pop("NIL_HIVE_PROBE_RETURNS", None)
+    args.probe_returns = args.events_fd is not None and returns is not None
+    if args.probe_returns and (returns != "1" or not args.probe_arithmetic):
+        parser.error("probe_returns requires probe_arithmetic")
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:

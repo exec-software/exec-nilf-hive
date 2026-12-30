@@ -5,7 +5,7 @@ import base64
 import hashlib
 import re
 
-from . import _rerun, arithmetic
+from . import _rerun, arithmetic, returns
 from .causes import Callers, decode_callers, topology, validate_callers, validate_paths
 from .regression import (MAX_FRAMES, MAX_REPORT_BYTES, _check_line, _frame, _json,
                          _state, _trace_key, _trace_setup, _trace_shape, _trace_target)
@@ -14,7 +14,9 @@ VISIT_SCHEMA = "nil.visits.v1"
 CALLER_SCHEMA = "nil.visits.v2"
 PATH_SCHEMA = "nil.visits.v3"
 ARITHMETIC_SCHEMA = "nil.visits.v4"
-EXPLAINED_SCHEMAS = (CALLER_SCHEMA, PATH_SCHEMA, ARITHMETIC_SCHEMA)
+RETURN_SCHEMA = "nil.visits.v5"
+CALCULATED_SCHEMAS = (ARITHMETIC_SCHEMA, RETURN_SCHEMA)
+EXPLAINED_SCHEMAS = (CALLER_SCHEMA, PATH_SCHEMA, *CALCULATED_SCHEMAS)
 VISIT_SCHEMAS = (VISIT_SCHEMA, *EXPLAINED_SCHEMAS)
 MAX_DIFFERENCES = 128
 # Empty bytes are never a JSON value. A missing local differs from a visible null.
@@ -49,7 +51,7 @@ def _row_size(row):
     columns = row["columns"]
     skeleton = dict(row, columns=dict.fromkeys(columns, ""))
     size = sum(map(len, columns.values()))
-    for name in ("arithmetic", "numbers"):
+    for name in ("arithmetic", "numbers", "returns"):
         if name in row:
             size += len(row[name])
             skeleton[name] = ""
@@ -70,7 +72,8 @@ def validate_visits(report):
         raise ValueError("Invalid visit target")
     keys = {"schema", "generation", "target", "frames"}
     explained = report["schema"] in EXPLAINED_SCHEMAS
-    calculations = report["schema"] == ARITHMETIC_SCHEMA
+    calculations = report["schema"] in CALCULATED_SCHEMAS
+    completed = report["schema"] == RETURN_SCHEMA
     row_keys = {"probe_count", "columns", "state", "instructions", "exit_code", "stdout"}
     if explained:
         if probe is None or not _fingerprint(report.get("topology")):
@@ -86,6 +89,11 @@ def validate_visits(report):
             widths = arithmetic.widths(report)
             keys.add("calculation_table")
             row_keys.update(("numbers", "number_count", "arithmetic"))
+        if completed:
+            returns.validate_table(report)
+            keys.add("return_table")
+            row_keys.add("returns")
+            used_groups = set()
         used_callers = set()
         keys.update(("caller_table", "topology"))
         row_keys.add("callers")
@@ -108,7 +116,9 @@ def validate_visits(report):
             raise ValueError(f"Invalid visit frame {index + 1}")
         if explained:
             codes = decode_callers(row, codebook, used_callers)
-            if calculations:
+            if completed:
+                returns.validate_frame(report, row, codes, used_groups, widths)
+            elif calculations:
                 arithmetic.validate_frame(widths, row, codes)
         if names is None:
             names = row["state"].keys()
@@ -127,6 +137,8 @@ def validate_visits(report):
             raise ValueError("Visit reference exceeds 64 MiB")
     if not any(row["probe_count"] for row in report["frames"]):
         raise ValueError("Visit reference contains no observations")
+    if completed and len(used_groups) != len(report["return_table"]):
+        raise ValueError("Unused completed return group")
     if explained and len(used_callers) != len(codebook):
         raise ValueError("Unused visit caller")
 
@@ -200,6 +212,7 @@ def capture_visits(vm, checkpoint=None, *, source, line=None, probe=None, frames
     Enable probe_caller=True on the session for graph explanations on comparison.
     Add caller_depth=2..8 to follow unchanged forwarded parameters across calls.
     Add probe_arithmetic=True at depth 2..8 to compare observed calculation inputs.
+    Include probe_returns=True to inspect completed numeric helper calls.
     A checkpoint applies once at the start. Later frames carry state forward.
     The reference contains names and deterministic fingerprints. Keep it private.
     """
@@ -236,9 +249,12 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             raise ValueError("Use the same probe_caller setting as the visit reference")
         if vm.caller_depth != reference.get("caller_depth", 1):
             raise ValueError("Use the same caller_depth as the visit reference")
-        if vm.probe_arithmetic != (reference["schema"] == ARITHMETIC_SCHEMA):
+        if vm.probe_arithmetic != (reference["schema"] in CALCULATED_SCHEMAS):
             raise ValueError("Use the same probe_arithmetic setting as the visit reference")
-    callers = Callers(reference, vm.caller_depth, calculations=vm.probe_arithmetic) if vm.probe_caller else None
+        if vm.probe_returns != (reference["schema"] == RETURN_SCHEMA):
+            raise ValueError("Use the same probe_returns setting as the visit reference")
+    callers = (Callers(reference, vm.caller_depth, calculations=vm.probe_arithmetic, completed=vm.probe_returns)
+               if vm.probe_caller else None)
     recording = callers.recording if callers else None
     path = str(location["source"])
     key = _trace_key(target)
@@ -246,8 +262,8 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
     start, generation = vm.run, vm.generation
     report = dict(schema=CALLER_SCHEMA if callers else VISIT_SCHEMA, generation=generation, target=target, frames=[])
     if vm.caller_depth > 1:
-        report.update(schema=ARITHMETIC_SCHEMA if vm.probe_arithmetic else PATH_SCHEMA,
-                      caller_depth=vm.caller_depth)
+        schema = ARITHMETIC_SCHEMA if vm.probe_arithmetic else PATH_SCHEMA
+        report.update(schema=RETURN_SCHEMA if vm.probe_returns else schema, caller_depth=vm.caller_depth)
     remaining = MAX_REPORT_BYTES - len(_json(report)) - 1
     counts = []
     instructions = 0
@@ -335,6 +351,9 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             if recording:
                 report["calculation_table"] = [recording.table.get(i + 1, []) for i in range(len(callers.table))]
                 remaining -= recording.size + max(0, len(callers.table) * 3 - 1)
+                if recording.groups:
+                    report["return_table"] = recording.groups.table
+                    remaining -= recording.groups.size
             if remaining < callers.size:
                 raise ValueError("Visit reference exceeds 64 MiB")
         return report

@@ -12,6 +12,7 @@ object
       item is "__main__.py"
       item is "_rerun.py"
       item is "arithmetic.py"
+      item is "returns.py"
       item is "author.py"
       item is "causes.py"
       item is "contributors.md"

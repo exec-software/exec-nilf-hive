@@ -7,7 +7,7 @@ import hashlib
 import re
 import struct
 
-from . import arithmetic
+from . import arithmetic, returns
 from .regression import MAX_REPORT_BYTES, _json
 from .session import MAX_CALLER_DEPTH, _valid_caller
 
@@ -184,10 +184,11 @@ def _argument(old, inputs, slot):
 class Callers:
     """One dictionary of call sites per revision and optionally one of observed paths."""
 
-    def __init__(self, reference, depth=1, *, calculations=False):
+    def __init__(self, reference, depth=1, *, calculations=False, completed=False):
         self.reference = reference
         self.depth = depth
-        self.recording = arithmetic.Recording() if calculations and reference is None else None
+        groups = returns.Groups() if completed and reference is None else None
+        self.recording = arithmetic.Recording(groups) if calculations and reference is None else None
         self.replay = arithmetic.Replay(reference) if calculations and reference is not None else None
         self.table = []
         self.index = {}
@@ -242,7 +243,7 @@ class Callers:
         if self.reference is not None:
             return  # Replay compares resolved identities, never dictionary indices.
         if self.recording:
-            self.recording.append(path[:-1], event["_arithmetic"], remaining - self.size)
+            self.recording.append(path[:-1], event["_arithmetic"], remaining - self.size, event.get("_returns"))
         if path not in self.path_index:
             if len(self.paths) >= _MAX_PATHS:
                 raise ValueError("More than 65535 distinct visit caller paths")
@@ -266,17 +267,73 @@ class Callers:
     def encoded(self):
         return base64.b64encode(self.codes).decode("ascii")
 
-    def _follow(self, origin, argument, event, path, *, level=0, pair=None):
+    def _returned(self, target, key, pair, event, path, level):
+        """Cross one observed return into a helper that has left the stack."""
+        old = self.completed[level].get(key)
+        current = self.outcomes[level].get(key)
+        if not old or not current:
+            target["stop"] = "return_unavailable"
+            self.partial = True
+            return
+        spec, values = old
+        if spec["site"] != current["site"] or spec["root"] != current["root"]:
+            target["stop"] = "return_changed"
+            self.partial = True
+            return
+        branches, stop = arithmetic.changes(spec["root"], values, current["nodes"], pair, returned=True)
+        if not branches:
+            target["stop"] = stop or "return_unavailable"
+            self.partial = True
+            return
+        result = target["returned"] = dict(site=spec["site"], root=spec["root"])
+        self._branches(result, branches, stop, event, path, level, binding=(spec, current))
+
+    def _branches(self, target, branches, stop, event, path, level, binding=None):
+        if stop:
+            target["stop"] = stop
+            self.partial = True
+        for operand, values in branches:
+            # An operand shared by several expressions can reappear at each
+            # level. Bound the entire expanded explanation, including returns.
+            if self.budget == 0:
+                target["stop"] = "trace_limit"
+                self.partial = True
+                return
+            self.budget -= 1
+            target.setdefault("operands", []).append(operand)
+            if operand["kind"] != "value_changed":
+                continue
+            if operand["op"] == "call":
+                self._returned(operand, operand["id"], values, event, path, level)
+            elif operand["op"] == "param":
+                # A returned parameter belongs to the completed helper. Map it
+                # through the matching call before continuing up the live stack.
+                if binding is not None:
+                    spec, current = binding
+                    argument = _argument(spec, current["inputs"], operand["id"] - 1)
+                    if argument is None:
+                        operand["stop"] = "argument_unavailable"
+                        self.partial = True
+                        continue
+                    operand["argument"] = argument
+                else:
+                    argument = dict(kind="same_source", op="param", after=operand["id"])
+                self._follow(operand, argument, event, path, level=level, pair=values,
+                             allow_return=binding is None)
+
+    def _follow(self, origin, argument, event, path, *, level=0, pair=None, allow_return=True):
         """Continue a common parameter, or branch at measured arithmetic operands."""
         target = origin
         for i in range(level, self.depth):
             if argument["kind"] != "same_source":
                 return
+            completed = (argument["op"] == "call" and self.replay and self.replay.groups is not None
+                         and (allow_return or i > level))
             computed = argument["op"] != "param"
             if computed:
                 if not self.replay:
                     return
-                if not arithmetic.supported(argument["op"], argument.get("operator")):
+                if not completed and not arithmetic.supported(argument["op"], argument.get("operator")):
                     target["stop"] = "unsupported_operation"
                     self.partial = True
                     return
@@ -288,24 +345,16 @@ class Callers:
                 origin["stop"] = "caller_unavailable"
                 self.partial = True
                 return
+            if completed:
+                self._returned(target, argument["after"], pair, event, path, i)
+                return
             if computed:
+                calls = ()
+                if self.outcomes and (allow_return or i > level):
+                    calls = self.outcomes[i].keys() | self.completed[i].keys()
                 branches, stop = arithmetic.changes(argument["after"], self.previous[i],
-                                                    event["_arithmetic"][i], pair)
-                if stop:
-                    target["stop"] = stop
-                    self.partial = True
-                for operand, values in branches:
-                    # An operand shared by several expressions can reappear
-                    # at each level. Bound the entire expanded explanation.
-                    if self.budget == 0:
-                        target["stop"] = "trace_limit"
-                        self.partial = True
-                        return
-                    self.budget -= 1
-                    target.setdefault("operands", []).append(operand)
-                    if operand["op"] == "param" and operand["kind"] == "value_changed":
-                        self._follow(operand, dict(kind="same_source", op="param", after=operand["id"]),
-                                     event, path, level=i, pair=values)
+                                                    event["_arithmetic"][i], pair, calls=calls)
+                self._branches(target, branches, stop, event, path, i)
                 return
             site = event["ancestors"][i]
             old = self.reference["caller_table"][path[i + 1] - 1]
@@ -342,7 +391,8 @@ class Callers:
             inputs = self.current[_site_key(site)]
             self.partial = False
             if self.replay:
-                self.previous = self.replay.read(event["hit"], path)
+                self.previous, self.completed = self.replay.read(event["hit"], path)
+                self.outcomes = [{item["call"]: item for item in group} for group in event.get("_returns", ())]
                 self.budget = 128
             for origin in origins:
                 if origin["op"] != "param":

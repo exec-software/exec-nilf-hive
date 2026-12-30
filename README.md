@@ -1579,6 +1579,32 @@ partial trace. This uses the original visits and needs no extra ticks.
 Keep references private. See [the decision](docs/adr/0031-arithmetic-operands.md)
 for supported operations, storage and limits.
 
+### Trace a completed call
+
+Run `python3 forward.py --returns` in [samples/host](samples/host).
+The wrapper calls `combine` twice before reaching the probe. On
+frame two, visit three, the earlier result changes. The second call
+has the same return instruction and a different purpose.
+
+Add `--returns` to both `nilprofile --regress --all-visits --explain`
+graph probe commands at `--caller-depth 2` or deeper. It enables
+arithmetic. With the SDK, set `probe_returns=True` alongside
+`probe_arithmetic=True` and the streaming caller options. Capture a
+new private `nil.visits.v5` reference and replay in the same mode.
+
+Read `argument.after` for the producing call in the wrapper. Then
+look at `returned.site` for the RET in the helper, `returned.root`
+for its expression and `returned.operands` for the changed inputs.
+Each parameter can identify its argument back in the wrapper and
+continue through `upstream`. Node IDs are local to each function.
+
+The VM observes up to eight recent direct numeric graph call sites
+per activation. It never runs the helper again to explain a visit.
+A missing result, a different return path or inconsistent evidence
+can leave a partial trace with `return_unavailable`, `return_changed`
+or `value_mismatch`. See [the decision](docs/adr/0032-completed-calls.md)
+for limits and storage.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including
