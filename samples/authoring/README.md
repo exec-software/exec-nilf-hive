@@ -1,8 +1,9 @@
 # A graph that writes a graph
 
 Choose [Ny](author.ny), [Matrix](author.matrix) or [Hivemind](author.hvb).
-Each author reads the parameter names of `cost`, builds `x * k + k`
-and calls [one shared Ny function](snapshots.ny) to save two snapshots.
+Each defines `cost` once. The compiler derives `build_cost("relay")`
+from the body and parameters. Each author finds the shared literal with
+`hive_find_literal` and calls [one shared Ny function](snapshots.ny) to save two snapshots.
 The first uses 2 and the second uses 7. Both uses point to the same
 literal node. The Hivemind source is ready to run. Its [Python
 generator](author.py) is included for editing.

@@ -1,20 +1,19 @@
 """Emit a Hivemind program that builds a second graph in the NIL runtime."""
 
 from pathlib import Path
-from hive import annotation, call, fn, link, module, show, unit
+from hive import annotation, call, current, fn, link, module, show, unit
 
 
-@fn(annotations=[annotation("signature", "layout")])
+@fn(annotations=[annotation("signature", "layout"), annotation("kernel", "build_cost")])
 def cost(x):
-    return x * 2 + 2
+    k = current()(2)
+    return x * k + k
 
 
 @fn
 def main():
-    graph = call("hive_graph", "relay", "cost", call("layout_names"))
-    x = call("hive_param", graph, 0)
-    k = call("hive_int", graph, 2)
-    result = x * k + k
+    result = call("build_cost", "relay")
+    k = call("hive_find_literal", result, 2)
     show(call("layout"))
     show(cost(5))
     return call("snapshots::save", result, k)

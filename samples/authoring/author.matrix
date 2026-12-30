@@ -3,15 +3,15 @@ read nil.std.hive
 read snapshots
 
 note signature with layout
+note kernel with build-cost
 cost receives x as override integer returns override integer begin paragraph
-    give x times 2 plus 2
+    value k is 2
+    give x times k plus k
 end paragraph
 
 main returns override integer begin paragraph
-    value graph is hive_graph with "relay", "cost", (layout_names with nothing)
-    value x is hive_param with graph, 0
-    value k is hive_int with graph, 2
-    value output is x times k plus k
+    value output is build_cost with "relay"
+    value k is hive_find_literal with output, 2
     say layout with nothing
     say cost with 5
     give snapshots::save with output, k
