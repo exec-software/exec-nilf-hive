@@ -13,8 +13,8 @@ from .profile import _save
 from .regression import (LINE_SCHEMA, TRACE_SCHEMA, MAX_FRAMES, MAX_REPORT_BYTES, MAX_SITES,
                          ProbeMismatch, _selection, _trace_target, capture_lines, capture_probes,
                          capture_trace, compare_probes, validate_probes)
-from .session import LiveSession
-from .visits import (CALLER_SCHEMA, MAX_DIFFERENCES, VISIT_SCHEMAS, capture_visits,
+from .session import MAX_CALLER_DEPTH, LiveSession
+from .visits import (EXPLAINED_SCHEMAS, MAX_DIFFERENCES, VISIT_SCHEMAS, capture_visits,
                      compare_visits, validate_visits)
 
 
@@ -67,6 +67,10 @@ def _reference(path):
 def _trace_options(parser, args):
     if args.explain and not (args.all_visits and args.probe):
         parser.error("--explain requires --all-visits and --probe FILE FUNCTION ID")
+    if args.caller_depth is None:
+        args.caller_depth = 1
+    elif not args.explain or not 1 <= args.caller_depth <= MAX_CALLER_DEPTH:
+        parser.error(f"--caller-depth requires --explain and a limit of 1..{MAX_CALLER_DEPTH}")
     if args.max_differences is not None:
         if not args.all_visits or not args.against or not 0 <= args.max_differences <= MAX_DIFFERENCES:
             parser.error(f"--max-differences requires --all-visits --against and a limit of 0..{MAX_DIFFERENCES}")
@@ -144,6 +148,8 @@ def main(argv=None, *, sdk=None, prog=None):
                           help="fingerprint every visit to one site, up to 65536 per frame")
     parser.add_argument("--explain", action="store_true",
                         help="record direct callers and trace changed graph inputs with --all-visits --probe")
+    parser.add_argument("--caller-depth", type=int, metavar="N",
+                        help=f"follow forwarded parameters through 1..{MAX_CALLER_DEPTH} observed calls with --explain (default 1)")
     parser.add_argument("--max-differences", type=int, metavar="N",
                         help="keep 0..128 differences with --all-visits --against (default 8), count all")
     parser.add_argument("--frames", type=int, help="trace one site for 1..120 consecutive runs after warmup")
@@ -194,8 +200,10 @@ def main(argv=None, *, sdk=None, prog=None):
         reference = _reference(args.against) if args.against else None
         if reference and (reference["schema"] in VISIT_SCHEMAS) != args.all_visits:
             parser.error("choose the same --all-visits mode as the reference")
-        if reference and (reference["schema"] == CALLER_SCHEMA) != args.explain:
+        if reference and (reference["schema"] in EXPLAINED_SCHEMAS) != args.explain:
             parser.error("choose the same --explain mode as the reference")
+        if reference and args.caller_depth != reference.get("caller_depth", 1):
+            parser.error("choose the same --caller-depth as the reference")
         if reference and (reference["schema"] in (TRACE_SCHEMA, *VISIT_SCHEMAS)) != (trace is not None):
             parser.error("choose the same trace or sweep mode as the reference")
         if reference and trace:
@@ -216,7 +224,8 @@ def main(argv=None, *, sdk=None, prog=None):
                          args=argv[cut + 1:], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          wait_for_fix=False, profile="counts", stdout_limit=_rerun.MAX_STDOUT,
                          probe_limit=args.probe_limit or 32, probe_hits=args.hits or 1,
-                         probe_stream=args.all_visits, probe_caller=args.explain) as vm:
+                         probe_stream=args.all_visits, probe_caller=args.explain,
+                         caller_depth=args.caller_depth) as vm:
             vm.wait(timeout=args.timeout)
             mark = vm.checkpoint(*args.state, timeout=args.timeout) if args.state else None
             if args.all_visits and reference is not None:

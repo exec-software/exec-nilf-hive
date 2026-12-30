@@ -27,6 +27,7 @@ from contextlib import ExitStack
 from . import _rerun
 from .profile import _Frame, _Sources, rank
 from .editor import Rejected, Source, _sdk_root
+from .session import MAX_CALLER_DEPTH, _confirmed_depth, _valid_chain
 
 _LIMIT = 128 * 1024 * 1024
 _VM_EVENT_LIMIT = 512 * 1024
@@ -218,15 +219,22 @@ class _Project:
         return struct.pack("!III", len(payload), len(path), line) + path + payload, (path, line, focus)
 
 
+def _location_bytes(site):
+    if site is None:
+        return 0
+    if (not isinstance(site, dict) or set(site) != {"file", "line"}
+            or not isinstance(site["file"], str) or not os.path.isabs(site["file"])
+            or "\0" in site["file"]
+            or type(site["line"]) is not int
+            or not 1 <= site["line"] <= 0x7fffffff):
+        raise ValueError("invalid interpreter probe caller")
+    return len(site["file"].encode())
+
+
 def _caller(site, sources):
     """Resolve only locations from the accepted build's checked dependencies."""
     if site is None:
         return None
-    if (not isinstance(site, dict) or set(site) != {"file", "line"}
-            or not isinstance(site["file"], str) or not os.path.isabs(site["file"])
-            or "\0" in site["file"] or type(site["line"]) is not int
-            or not 1 <= site["line"] <= 0x7fffffff):
-        raise ValueError("invalid interpreter probe caller")
     path = Path(site["file"])
     if path not in sources.digests:
         return None
@@ -239,6 +247,42 @@ def _caller(site, sources):
             and len(sources.graphs[site["file"]]._functions.get(location["function"], ())) == 1):
         return dict(file=name, function=location["function"], id=location["id"])
     return None
+
+
+def _resolve_callers(event, sources, depth, sent):
+    """Resolve a contiguous prefix and send each graph binding once per run."""
+    raw = [event["caller"], *event.get("ancestors", ())]
+    # Validate even the suffix that may be discarded at an unsupported frame.
+    if sum(map(_location_bytes, raw)) > 16384:
+        raise ValueError("interpreter probe caller paths exceed 16 KiB")
+    event["caller"] = None
+    if depth > 1:
+        event["ancestors"] = []
+    for i, location in enumerate(raw):
+        if location is None:
+            break
+        key = (location["file"], location["line"])
+        # Reuse the accepted location for every activation of this call.
+        # The cache is discarded at each revision and rerun boundary.
+        fresh = key not in sent
+        if fresh:
+            site = _caller(location, sources)
+            if site is None:
+                break
+            sent[key] = site
+        else:
+            site = sent[key]
+        if i:
+            event["ancestors"].append(site)
+        else:
+            event["caller"] = site
+        if fresh and "id" in site:
+            from .causes import argument_sources
+            inputs = argument_sources(sources.graphs[location["file"]], site)
+            if i:
+                event.setdefault("_ancestor_inputs", {})[str(i - 1)] = inputs
+            else:
+                event["_caller_inputs"] = inputs
 
 
 def _focused(event, focus):
@@ -516,6 +560,8 @@ def _watch(project, emit, argv, cancelled, requests):
             mode.append("--live-probe-stream")
             if project.args.probe_caller:
                 mode.append("--live-probe-caller")
+                if project.args.caller_depth > 1:
+                    mode.extend(["--live-caller-depth", str(project.args.caller_depth)])
         elif project.args.probe_hits > 1:
             mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
@@ -571,6 +617,8 @@ def _watch(project, emit, argv, cancelled, requests):
                                 raise ValueError("interpreter did not confirm the requested probe_stream")
                             if event.get("probe_caller", False) is not project.args.probe_caller:
                                 raise ValueError("interpreter did not confirm the requested probe_caller")
+                            if not _confirmed_depth(event, project.args.caller_depth):
+                                raise ValueError("interpreter did not confirm the requested caller_depth")
                             hits = event.get("probe_hits", 1)
                             if type(hits) is not int or hits != project.args.probe_hits:
                                 raise ValueError("interpreter did not confirm the requested probe_hits")
@@ -605,7 +653,7 @@ def _watch(project, emit, argv, cancelled, requests):
                             sent = incoming = None
                         if kind in ("ready", "applied", "rerun"):
                             waiting = False
-                            sent_callers = set()
+                            sent_callers = {}
                         elif kind == "waiting":
                             waiting = True
                         builds.observe(event)
@@ -624,17 +672,11 @@ def _watch(project, emit, argv, cancelled, requests):
                                 raise ValueError("unexpected live probe position")
                             if ("caller" in event) != project.args.probe_caller:
                                 raise ValueError("unexpected interpreter probe caller field")
+                            if (not _valid_chain(event, project.args.caller_depth)
+                                    or "_caller_inputs" in event or "_ancestor_inputs" in event):
+                                raise ValueError("unexpected interpreter probe caller chain")
                             if project.args.probe_caller:
-                                raw = event["caller"]
-                                caller = event["caller"] = _caller(raw, sources)
-                                if caller and "id" in caller:
-                                    # Send the positional bindings once per executed call site
-                                    # per run. Use the indexed bytes of the accepted revision.
-                                    site = (raw["file"], raw["line"])
-                                    if site not in sent_callers:
-                                        from .causes import argument_sources
-                                        event["_caller_inputs"] = argument_sources(sources.graphs[raw["file"]], caller)
-                                        sent_callers.add(site)
+                                _resolve_callers(event, sources, project.args.caller_depth, sent_callers)
                             _focused(event, bound[2])
                         emit(event)
                 if writes:
@@ -752,6 +794,9 @@ def main(argv=None):
     args.probe_caller = args.events_fd is not None and caller is not None
     if args.probe_caller and (caller != "1" or not args.probe_stream or not args.profile):
         parser.error("probe_caller requires probe_stream and profile")
+    args.caller_depth = _session_limit(parser, args, "caller_depth", MAX_CALLER_DEPTH, 1)
+    if args.caller_depth > 1 and not args.probe_caller:
+        parser.error("caller_depth above one requires probe_caller")
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:

@@ -33,6 +33,7 @@ sys.path.insert(0,sys.argv.pop(1))
 runpy.run_module('hive.live',run_name='__main__',alter_sys=True)
 """
 _MAX_EVENT = 1024 * 1024
+MAX_CALLER_DEPTH = 8
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,6 +87,38 @@ def _valid_caller(value):
         return False
 
 
+def _confirmed_depth(event, depth):
+    if depth == 1:
+        return "caller_depth" not in event
+    return type(event.get("caller_depth")) is int and event["caller_depth"] == depth
+
+
+def _valid_chain(event, depth):
+    """Both hops use the same contiguous, nearest-first wire shape."""
+    if depth == 1:
+        return "ancestors" not in event
+    sites = event.get("ancestors")
+    return (isinstance(sites, list) and len(sites) < depth
+            and (not sites or event.get("caller") is not None) and None not in sites)
+
+
+def _valid_bindings(event):
+    if "_caller_inputs" not in event and "_ancestor_inputs" not in event:
+        return True
+    from .causes import _valid_inputs
+    if "_caller_inputs" in event:
+        if not (event.get("caller") and "id" in event["caller"]
+                and _valid_inputs(event["_caller_inputs"], live=True)):
+            return False
+    if "_ancestor_inputs" in event:
+        bindings = event["_ancestor_inputs"]
+        slots = {str(i) for i, site in enumerate(event.get("ancestors", ())) if "id" in site}
+        if (not isinstance(bindings, dict) or not bindings or not bindings.keys() <= slots
+                or not all(_valid_inputs(inputs, live=True) for inputs in bindings.values())):
+            return False
+    return True
+
+
 class LiveSession:
     """Launch directly with entry=... or through Djinn with project=....
 
@@ -98,6 +131,8 @@ class LiveSession:
     without retaining previews. A run above 65,536 visits fails at the
     waiting boundary. Set probe_caller=True with streaming and profiling
     to receive the direct call site on each probe, or None if unavailable.
+    caller_depth=2..8 also collects outer sites in ancestors, nearest first.
+    A chain ends at the first unverified location.
     state holds the migration receipt from the last
     accepted code revision, when present.
     probe_limit bounds upstream nodes and edges separately (1..128, default 8)
@@ -114,7 +149,7 @@ class LiveSession:
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
                  probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False,
-                 probe_caller=False, _buffered=False):
+                 probe_caller=False, caller_depth=1, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -160,6 +195,11 @@ class LiveSession:
         if type(probe_caller) is not bool or (probe_caller and not (probe_stream and profile)):
             raise ValueError("probe_caller must be a boolean and requires probe_stream and profile")
         self._probe_caller = probe_caller
+        if type(caller_depth) is not int or not 1 <= caller_depth <= MAX_CALLER_DEPTH:
+            raise ValueError(f"caller_depth must be an integer from 1 to {MAX_CALLER_DEPTH}")
+        if caller_depth > 1 and not probe_caller:
+            raise ValueError("caller_depth above one requires probe_caller=True")
+        self._caller_depth = caller_depth
         if origins is not None and not profile:
             raise ValueError("origins require profile=True or 'counts'")
         self._profiling = profile
@@ -192,8 +232,11 @@ class LiveSession:
         env.pop("NIL_HIVE_PROBE_HITS_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_STREAM", None)
         env.pop("NIL_HIVE_PROBE_CALLER", None)
+        env.pop("NIL_HIVE_CALLER_DEPTH_LIMIT", None)
         if probe_caller:
             env["NIL_HIVE_PROBE_CALLER"] = "1"
+            if caller_depth > 1:
+                env["NIL_HIVE_CALLER_DEPTH_LIMIT"] = str(caller_depth)
         if probe_stream:
             env["NIL_HIVE_PROBE_STREAM"] = "1"
         elif probe_hits > 1:
@@ -275,6 +318,11 @@ class LiveSession:
         return self._probe_caller
 
     @property
+    def caller_depth(self):
+        """Maximum observed sites including the immediate caller."""
+        return self._caller_depth
+
+    @property
     def probes(self):
         """The current run's retained hits in execution order."""
         return tuple(self._probes)
@@ -346,6 +394,8 @@ class LiveSession:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_stream"})
                 if event.get("probe_caller", False) is not self._probe_caller:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_caller"})
+                if not _confirmed_depth(event, self._caller_depth):
+                    raise LiveError({"message": "live SDK host did not confirm the requested caller_depth"})
                 if event.get("stdout_limit") != self._stdout_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")
@@ -417,6 +467,10 @@ class LiveSession:
         elif kind == "probe":
             if ("caller" in event) != self._probe_caller or not _valid_caller(event.get("caller")):
                 raise LiveError({"message": "invalid or missing live probe caller"})
+            if (not _valid_chain(event, self._caller_depth)
+                    or (self._caller_depth > 1 and not all(map(_valid_caller, event["ancestors"])))
+                    or not _valid_bindings(event)):
+                raise LiveError({"message": "invalid live probe caller chain or bindings"})
             limit = _rerun.MAX_PROBE_STREAM if self._probe_stream else self._probe_hits
             hit = event.get("hit", 1 if limit == 1 else None)
             if (self._at_boundary or type(hit) is not int or hit != self._probe_count + 1

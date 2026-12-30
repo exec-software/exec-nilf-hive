@@ -1,4 +1,4 @@
-"""Explain a changed graph preview using data edges and the observed direct caller."""
+"""Explain a changed graph preview using data edges and observed positional calls."""
 from __future__ import annotations
 
 import base64
@@ -8,11 +8,12 @@ import re
 import struct
 
 from .regression import MAX_REPORT_BYTES, _json
-from .session import _valid_caller
+from .session import MAX_CALLER_DEPTH, _valid_caller
 
 # Code zero means that the VM could not verify a direct caller. Each frame
 # stores two bytes per visit, regardless of the number of arguments.
 _MAX_CALLERS = 4096
+_MAX_PATHS = 65535
 _MAX_ARGUMENTS = 128
 _CODE = struct.Struct("!H")
 
@@ -31,6 +32,8 @@ def argument_sources(graph, caller):
         node = nodes.get(key)
         if node is None:
             # An implicit parameter has no instruction bytes.
+            if not 1 <= key <= len(graph.parameters(caller["function"])):
+                raise ValueError("Unknown caller input")
             result.append([key, None, "param", None])
             continue
         digest = hashlib.sha256(data[node["offset"]:node["end"]]).hexdigest()
@@ -55,6 +58,7 @@ def _valid_inputs(inputs, *, live):
                     or not re.fullmatch("[0-9a-f]{64}", item[1])))):
             return False
         if live and (not isinstance(item[2], str) or not re.fullmatch("[a-z_0-9]+", item[2])
+                     or (item[2] == "param") != (item[1] is None)
                      or (item[3] is not None and type(item[3]) not in (int, str))):
             return False
     return True
@@ -74,6 +78,28 @@ def validate_callers(table):
         if name in seen:
             raise ValueError("Duplicate visit caller")
         seen.add(name)
+
+
+def validate_paths(paths, depth, table):
+    """Paths and sites are both numbered at first use. Recursion may repeat a site."""
+    if (type(depth) is not int or not 2 <= depth <= MAX_CALLER_DEPTH
+            or not isinstance(paths, list) or len(paths) > _MAX_PATHS):
+        raise ValueError("Invalid visit caller depth or paths")
+    seen = set()
+    last = 0
+    for path in paths:
+        if not isinstance(path, list) or not 1 <= len(path) <= depth:
+            raise ValueError("Invalid visit caller path length")
+        for code in path:
+            if type(code) is not int or not 1 <= code <= min(last + 1, len(table)):
+                raise ValueError("Invalid visit caller path index")
+            last = max(last, code)
+        key = tuple(path)
+        if key in seen:
+            raise ValueError("Duplicate visit caller path")
+        seen.add(key)
+    if last != len(table):
+        raise ValueError("Unused visit caller")
 
 
 def decode_callers(row, table, used=None):
@@ -137,54 +163,128 @@ def _origins(event, changed):
     return origins, incomplete
 
 
-class Callers:
-    """Per-measurement dictionary. The live side supplies every binding once per run."""
+def _site_key(site):
+    return site["file"], site.get("function"), site.get("id"), site.get("line")
 
-    def __init__(self, reference):
+
+def _argument(old, inputs, slot):
+    if slot >= len(inputs) or len(inputs) != len(old["inputs"]):
+        return None
+    before, previous = old["inputs"][slot]
+    after, digest, op, operator = inputs[slot]
+    kind = ("rewired" if before != after else
+            "definition_changed" if previous != digest else "same_source")
+    argument = dict(slot=slot, before=before, after=after, op=op, kind=kind)
+    if operator is not None:
+        argument["operator"] = operator
+    return argument
+
+
+class Callers:
+    """One dictionary of call sites per revision and optionally one of observed paths."""
+
+    def __init__(self, reference, depth=1):
         self.reference = reference
+        self.depth = depth
         self.table = []
         self.index = {}
         self.size = len(',"caller_table":[]')
+        if depth > 1:
+            self.paths = []
+            self.path_index = {}
+            self.size += len(',"caller_paths":[]')
 
     def start(self, expected):
         self.current = {}
-        self.codes = (bytearray() if expected is None else
-                      decode_callers(expected, self.reference["caller_table"]))
+        if expected is None:
+            self.codes = bytearray()
+        else:
+            column = "caller_paths" if self.depth > 1 else "caller_table"
+            self.codes = decode_callers(expected, self.reference[column])
+
+    def _site(self, site, inputs):
+        key = _site_key(site)
+        if key in self.current:
+            if inputs is not None:
+                raise ValueError("Repeated live call bindings")
+            return self.index[key]
+        if "line" in site and inputs is None:
+            inputs = []
+        if not _valid_inputs(inputs, live=True) or ("line" in site and inputs):
+            raise ValueError("Missing or invalid live call inputs")
+        self.current[key] = inputs
+        entry = dict(site=site, inputs=[item[:2] for item in inputs])
+        if key not in self.index:
+            if len(self.table) >= _MAX_CALLERS:
+                raise ValueError("More than 4096 distinct visit callers")
+            self.size += len(_json(entry)) + bool(self.table)
+            if self.size > MAX_REPORT_BYTES:
+                raise ValueError("Visit caller table exceeds 64 MiB")
+            self.table.append(entry)
+            self.index[key] = len(self.table)
+        elif self.table[self.index[key] - 1] != entry:
+            raise ValueError("Caller inputs changed within one revision")
+        return self.index[key]
+
+    def _path(self, event, direct):
+        # Site IDs are local to each revision. A shared prefix or a recursive
+        # activation need not duplicate the positional producer fingerprints.
+        bindings = event.get("_ancestor_inputs", {})
+        path = (direct, *(self._site(site, bindings.get(str(i)))
+                          for i, site in enumerate(event["ancestors"])))
+        if self.reference is not None:
+            return  # Replay compares resolved identities, never dictionary indices.
+        if path not in self.path_index:
+            if len(self.paths) >= _MAX_PATHS:
+                raise ValueError("More than 65535 distinct visit caller paths")
+            self.size += len(_json(path)) + bool(self.paths)
+            if self.size > MAX_REPORT_BYTES:
+                raise ValueError("Visit caller paths exceed 64 MiB")
+            self.paths.append(list(path))
+            self.path_index[path] = len(self.paths)
+        return self.path_index[path]
 
     def observe(self, event):
         site = event["caller"]
         code = 0
         if site is not None:
-            key = (site["file"], site.get("function"), site.get("id"), site.get("line"))
-            if key not in self.current:
-                inputs = event.get("_caller_inputs") if "id" in site else []
-                if not _valid_inputs(inputs, live=True):
-                    raise ValueError("Missing or invalid live call inputs")
-                self.current[key] = inputs
-                entry = dict(site=site, inputs=[item[:2] for item in inputs])
-                if key not in self.index:
-                    if len(self.table) >= _MAX_CALLERS:
-                        raise ValueError("More than 4096 distinct visit callers")
-                    self.size += len(_json(entry)) + bool(self.table)
-                    if self.size > MAX_REPORT_BYTES:
-                        raise ValueError("Visit caller table exceeds 64 MiB")
-                    self.table.append(entry)
-                    self.index[key] = len(self.table)
-                elif self.table[self.index[key] - 1] != entry:
-                    raise ValueError("Caller inputs changed within one revision")
-            elif "_caller_inputs" in event:
-                raise ValueError("Repeated live call bindings")
-            code = self.index[key]
+            code = self._site(site, event.get("_caller_inputs"))
+            if self.depth > 1:
+                code = self._path(event, code)
         if self.reference is None:
             self.codes.extend(_CODE.pack(code))
 
     def encoded(self):
         return base64.b64encode(self.codes).decode("ascii")
 
+    def _follow(self, origin, argument, event, path):
+        """Only the same implicit parameter in both revisions proves forwarding."""
+        for i in range(self.depth):
+            if argument["op"] != "param" or argument["kind"] != "same_source":
+                return None
+            if i + 1 == self.depth:
+                return "depth_limit"
+            if i >= len(event["ancestors"]) or i + 1 >= len(path):
+                return "caller_unavailable"
+            site = event["ancestors"][i]
+            old = self.reference["caller_table"][path[i + 1] - 1]
+            if site != old["site"]:
+                return "caller_changed"
+            step = dict(caller=site)
+            origin.setdefault("upstream", []).append(step)
+            if "line" in site:
+                return None  # A Ny or Matrix location cannot establish a graph slot.
+            inputs = self.current[_site_key(site)]
+            argument = _argument(old, inputs, argument["after"] - 1)
+            if argument is None:
+                return "argument_unavailable"
+            step["argument"] = argument
+
     def explain(self, event, changed):
         site = event["caller"]
         code, = _CODE.unpack_from(self.codes, (event["hit"] - 1) * _CODE.size)
-        old = self.reference["caller_table"][code - 1] if code else None
+        path = self.reference["caller_paths"][code - 1] if code and self.depth > 1 else [code]
+        old = self.reference["caller_table"][path[0] - 1] if code else None
         if self.reference["topology"] != topology(event):
             return dict(status="graph_changed", caller=site, origins=[])
         origins, partial = _origins(event, changed)
@@ -194,20 +294,18 @@ class Callers:
         elif old["site"] != site:
             status = "caller_changed"
         elif "id" in site:
-            inputs = self.current[(site["file"], site["function"], site["id"], None)]
+            inputs = self.current[_site_key(site)]
             for origin in origins:
                 if origin["op"] != "param":
                     continue
-                slot = origin["id"] - 1
-                if slot >= len(inputs) or len(inputs) != len(old["inputs"]):
+                argument = _argument(old, inputs, origin["id"] - 1)
+                if argument is None:
                     status = "partial"
                     continue
-                before, previous = old["inputs"][slot]
-                after, digest, op, operator = inputs[slot]
-                kind = ("rewired" if before != after else
-                        "definition_changed" if previous != digest else "same_source")
-                argument = dict(slot=slot, before=before, after=after, op=op, kind=kind)
-                if operator is not None:
-                    argument["operator"] = operator
                 origin["argument"] = argument
+                if self.depth > 1:
+                    stop = self._follow(origin, argument, event, path)
+                    if stop:
+                        origin["stop"] = stop
+                        status = "partial"
         return dict(status=status, caller=site, origins=origins)

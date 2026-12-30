@@ -1527,10 +1527,34 @@ incompatible topologies. `caller_changed` and `caller_unavailable` prevent
 a positional argument comparison. Only retained value differences get
 explanations. Changing only the caller does not change the match verdict.
 
-Use matching `probe_caller` settings for capture and comparison. Explained
+Use matching `probe_caller` settings for capture and comparison. Direct caller
 references use `nil.visits.v2`. Ordinary references remain `nil.visits.v1`.
 Caller IDs, source names and fingerprints belong in private files. See
 [the design decision](docs/adr/0029-visit-causes.md) for bounds.
+
+### Follow a forwarded argument
+
+Run `python3 forward.py` in [samples/host](samples/host) with the SDK
+environment set. The Ny loop calls a Hivemind wrapper that passes its
+arguments to `advance`. On frame two, visit three, the value of the
+first argument changes. Call 3 in `step` still forwards parameter 1.
+The origin's `upstream` list gives the outer call at `loop.ny:9`.
+
+Use `probe_caller=True, caller_depth=2` with the streaming options
+above, or add `--caller-depth 2` to both `--explain` commands. Depth
+counts the direct caller and ranges from 1 through 8. Depth above 1
+requires a new `nil.visits.v3` reference. Use the same depth on replay.
+A raw probe keeps `caller` and adds `ancestors`, nearest first.
+
+For a positional graph call, each `upstream` step has a `caller` and
+the corresponding `argument`. An unchanged forwarded parameter can
+select a different slot in the next caller. A computed argument,
+rewire or source line ends the trace. A line has no graph slot.
+If evidence ends early, the origin's `stop` is `depth_limit`,
+`caller_changed`, `caller_unavailable` or `argument_unavailable`.
+The explanation remains `partial` and keeps verified links. The
+[reference format](docs/adr/0030-forwarded-arguments.md) stores
+each distinct path once and uses two bytes per visit before Base64.
 
 ### Read output at a live boundary
 
