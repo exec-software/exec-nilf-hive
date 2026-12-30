@@ -6,10 +6,13 @@ import hashlib
 import re
 
 from . import _rerun
+from .causes import Callers, decode_callers, topology, validate_callers
 from .regression import (MAX_FRAMES, MAX_REPORT_BYTES, _check_line, _frame, _json,
                          _state, _trace_key, _trace_setup, _trace_shape, _trace_target)
 
 VISIT_SCHEMA = "nil.visits.v1"
+CALLER_SCHEMA = "nil.visits.v2"
+VISIT_SCHEMAS = (VISIT_SCHEMA, CALLER_SCHEMA)
 MAX_DIFFERENCES = 128
 # Empty bytes are never a JSON value. A missing local differs from a visible null.
 _ABSENT = hashlib.sha256(b"").digest()
@@ -46,7 +49,7 @@ def _row_size(row):
 
 def validate_visits(report):
     """Require complete, portable columns before starting or advancing a guest."""
-    if (not isinstance(report, dict) or report.get("schema") != VISIT_SCHEMA
+    if (not isinstance(report, dict) or report.get("schema") not in VISIT_SCHEMAS
             or type(report.get("generation")) is not int or report["generation"] < 1
             or not isinstance(report.get("target"), dict) or not isinstance(report.get("frames"), list)
             or not 1 <= len(report["frames"]) <= MAX_FRAMES):
@@ -57,6 +60,15 @@ def validate_visits(report):
     if not isinstance(target.get("file"), str) or _trace_target(target["file"], line, probe) != target:
         raise ValueError("Invalid visit target")
     keys = {"schema", "generation", "target", "frames"}
+    explained = report["schema"] == CALLER_SCHEMA
+    row_keys = {"probe_count", "columns", "state", "instructions", "exit_code", "stdout"}
+    if explained:
+        if probe is None or not _fingerprint(report.get("topology")):
+            raise ValueError("Expected graph topology for explained visits")
+        validate_callers(report.get("caller_table"))
+        used_callers = set()
+        keys.update(("caller_table", "topology"))
+        row_keys.add("callers")
     if probe is not None:
         keys.add("graph")
         if not _fingerprint(report.get("graph")):
@@ -67,13 +79,15 @@ def validate_visits(report):
     size = len(_json(dict(report, frames=[]))) + 1
     for index, row in enumerate(report["frames"]):
         if (not isinstance(row, dict)
-                or set(row) != {"probe_count", "columns", "state", "instructions", "exit_code", "stdout"}
+                or set(row) != row_keys
                 or type(row["probe_count"]) is not int or not 0 <= row["probe_count"] <= _rerun.MAX_PROBE_STREAM
                 or type(row["instructions"]) is not int or row["instructions"] < 0
                 or type(row["exit_code"]) is not int or not _fingerprint(row["stdout"])
                 or not isinstance(row["columns"], dict) or len(row["columns"]) > 128
                 or not isinstance(row["state"], dict) or not all(map(_fingerprint, row["state"].values()))):
             raise ValueError(f"Invalid visit frame {index + 1}")
+        if explained:
+            decode_callers(row, report["caller_table"], used_callers)
         if names is None:
             names = row["state"].keys()
             if names:
@@ -91,6 +105,8 @@ def validate_visits(report):
             raise ValueError("Visit reference exceeds 64 MiB")
     if not any(row["probe_count"] for row in report["frames"]):
         raise ValueError("Visit reference contains no observations")
+    if explained and len(used_callers) != len(report["caller_table"]):
+        raise ValueError("Unused visit caller")
 
 
 class _Differences:
@@ -101,11 +117,13 @@ class _Differences:
         self.rows = []
         self.size = 0
 
-    def add(self, frame, field, hit=None, names=None, values=None):
+    def add(self, frame, field, hit=None, names=None, values=None, explanation=None):
         self.count += 1
         if len(self.rows) >= self.limit:
             return
         row = dict(frame=frame, field=field)
+        if explanation is not None:
+            row["explanation"] = explanation
         if hit is not None:
             row["hit"] = hit
         if names:
@@ -117,7 +135,7 @@ class _Differences:
             raise ValueError("Visit differences exceed 64 MiB")
         self.rows.append(row)
 
-    def compare(self, frame, hit, field, values, columns):
+    def compare(self, frame, hit, field, values, columns, *, callers=None, event=None):
         offset = (hit - 1) * _WIDTH
         changed = values.keys() - columns.keys()
         for name, data in columns.items():
@@ -125,7 +143,16 @@ class _Differences:
             if data[offset:offset + _WIDTH] != digest:
                 changed.add(name)
         if changed:
-            self.add(frame, field, hit, changed, values)
+            explanation = None
+            if callers is not None and len(self.rows) < self.limit:
+                # A missing preview is a coverage difference, not evidence that
+                # a visible producer changed its value on a common path.
+                common = {name for name in changed if name in values and name in columns
+                          and columns[name][offset:offset + _WIDTH] != _ABSENT}
+                explanation = callers.explain(event, common)
+                if common != changed and explanation["status"] == "traced":
+                    explanation["status"] = "partial"
+            self.add(frame, field, hit, changed, values, explanation)
 
 
 def _append(columns, hit, values, remaining):
@@ -144,6 +171,7 @@ def capture_visits(vm, checkpoint=None, *, source, line=None, probe=None, frames
     """Fingerprint every visible input at one site. Requires probe_stream, profile and stdout_limit.
 
     Select an entry-relative source with line=N or probe=(function, id).
+    Enable probe_caller=True on the session for graph explanations on comparison.
     A checkpoint applies once at the start. Later frames carry state forward.
     The reference contains names and deterministic fingerprints. Keep it private.
     """
@@ -173,11 +201,16 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
     location = _trace_setup(vm, target, frames, timeout)
     if not vm.probe_stream:
         raise ValueError("Enable probe_stream=True to compare all visits")
+    if vm.probe_caller and "line" in target:
+        raise ValueError("Caller explanations require a graph probe")
+    if reference is not None and vm.probe_caller != (reference["schema"] == CALLER_SCHEMA):
+        raise ValueError("Use the same probe_caller setting as the visit reference")
+    callers = Callers(reference) if vm.probe_caller else None
     path = str(location["source"])
     key = _trace_key(target)
     field = "locals" if "line" in target else "values"
     start, generation = vm.run, vm.generation
-    report = dict(schema=VISIT_SCHEMA, generation=generation, target=target, frames=[])
+    report = dict(schema=CALLER_SCHEMA if callers else VISIT_SCHEMA, generation=generation, target=target, frames=[])
     remaining = MAX_REPORT_BYTES - len(_json(report)) - 1
     counts = []
     instructions = 0
@@ -193,25 +226,33 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             graph = _digest(_trace_shape(event, target, key)).hex()
             if "graph" not in report:
                 report["graph"] = graph
+                if callers is not None:
+                    report["topology"] = topology(event)
+                    remaining -= len(',"topology":""') + len(report["topology"])
                 remaining -= len(',"graph":""') + len(graph)
                 if reference is not None and graph != reference["graph"]:
                     diff.add(index, "graph")
             elif report["graph"] != graph:
                 raise RuntimeError(f"Graph slice changed during trace at {key}")
         hit, values = event["hit"], event[field]
+        if callers is not None:
+            callers.observe(event)
         if reference is None:
-            _append(columns, hit, values, remaining)
+            _append(columns, hit, values, remaining - (callers.size if callers else 0))
         elif hit > expected["probe_count"]:
             diff.add(index, "added", hit, values.keys(), values)
         else:
-            diff.compare(index, hit, field, values, columns)
+            diff.compare(index, hit, field, values, columns, callers=callers, event=event)
 
     for index in range(1, frames + 1):
         columns = {}
+        expected = None
         if reference is not None:
             expected = reference["frames"][index - 1]
             columns = {name: _decode(data, expected["probe_count"])
                        for name, data in expected["columns"].items()}
+        if callers is not None:
+            callers.start(expected)
         with vm.consume_probes(observe):
             frame, profile = _frame(vm, checkpoint if index == 1 else None, timeout, **location)
         location = {}
@@ -225,6 +266,8 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
                    state=state)
         instructions += row["instructions"]
         if reference is None:
+            if callers is not None:
+                row["callers"] = callers.encoded()
             row["columns"] = {name: base64.b64encode(data).decode("ascii")
                               for name, data in sorted(columns.items())}
             remaining -= _row_size(row) + (index > 1)
@@ -243,6 +286,10 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
     if reference is None:
         if not any(counts):
             raise RuntimeError(f"No visits to {key} in {frames} frame(s)")
+        if callers is not None:
+            report["caller_table"] = callers.table
+            if remaining < callers.size:
+                raise ValueError("Visit reference exceeds 64 MiB")
         return report
     return dict(schema="nil.visit-diff.v1", generation=generation, target=target, frames=frames,
                 counts=counts, visits=sum(counts), instructions=instructions, matched=diff.count == 0,

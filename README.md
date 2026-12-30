@@ -1474,6 +1474,64 @@ reference budget fails the check. For a custom inspector use
 synchronously and wait for the completed boundary before accepting results.
 Streaming costs extra debugger traffic. Use sampled probes for quick checks.
 
+### Explain a changed graph input
+
+Add `--explain` when recording and comparing a graph visit reference.
+In a disposable copy of [samples/host](samples/host), run the first
+command, change `then 7` to `then 9` in `loop.ny`, then run the second.
+
+```sh
+work="$(mktemp -d)"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --all-visits --explain \
+  --probe accumulator.hvb advance 6 --save "$work/calls.json"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --all-visits --explain \
+  --probe accumulator.hvb advance 6 --against "$work/calls.json"
+```
+
+The diagnostic identifies hit 3 of frame 2. Two visible values changed,
+at nodes 1 and 5. The explanation follows one path from parameter 1
+through addition 5 to the probed return at 6. The VM observed the direct
+call at `loop.ny:9`. No extra run or caller-local dump is required.
+
+```python
+from hive import LiveBuffer, capture_visits, compare_visits
+from pathlib import Path
+
+files = {name: Path(name).read_bytes() for name in ("loop.ny", "accumulator.hvb")}
+with LiveBuffer("loop.ny", files, profile="counts", stdout_limit=256,
+                probe_stream=True, probe_caller=True) as live:
+    live.wait()
+    vm = live.vm
+    mark = vm.checkpoint("total")
+    ref = capture_visits(vm, mark, source="accumulator.hvb", probe=("advance", 6), frames=3)
+    live.push("loop.ny", files["loop.ny"].replace(b"then 7", b"then 9"))
+    result = compare_visits(vm, ref, mark)
+    print(result["differences"][0]["explanation"])
+```
+
+Start the Python example from the original files. For a direct Hivemind
+caller, `caller` identifies the function and call node. An origin at a
+parameter may have an `argument` with a zero-based slot and the before
+and after producer IDs. A `rewired` slot changed producer. A
+`definition_changed` producer kept its ID and changed its instruction
+bytes. `same_source` means the direct producer's own bytes agree.
+Earlier dependencies and state can still differ. A Ny or Matrix caller
+is identified by its entry-relative file and one-based line.
+
+`traced` means the checker found an observed dependency path. It follows
+changed, visible values toward the probe and reports one shortest path
+per origin. Several inputs may contribute. This evidence cannot establish
+which input alone caused the result. `partial` indicates a gap such as
+an invisible arm or missing value. `graph_changed` suppresses paths across
+incompatible topologies. `caller_changed` and `caller_unavailable` prevent
+a positional argument comparison. Only retained value differences get
+explanations. Changing only the caller does not change the match verdict.
+
+Use matching `probe_caller` settings for capture and comparison. Explained
+references use `nil.visits.v2`. Ordinary references remain `nil.visits.v1`.
+Caller IDs, source names and fingerprints belong in private files. See
+[the design decision](docs/adr/0029-visit-causes.md) for bounds.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including

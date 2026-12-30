@@ -205,7 +205,8 @@ class _Project:
         if self.args.profile:
             # Resolve graph bytes while we hold the checked revision. A user
             # can start editing the next version before this one finishes.
-            sources = _Sources(self.entry, self.assembler, self.stdlib, None, digests=deps)
+            sources = _Sources(self.entry, self.assembler, self.stdlib, None, digests=deps,
+                               keep_graphs=self.args.probe_caller)
             for source in deps:
                 if source.suffix.lower() == ".hvb":
                     sources.location(str(source), 0)
@@ -215,6 +216,29 @@ class _Project:
         self.states = before
         self.digests = deps
         return struct.pack("!III", len(payload), len(path), line) + path + payload, (path, line, focus)
+
+
+def _caller(site, sources):
+    """Resolve only locations from the accepted build's checked dependencies."""
+    if site is None:
+        return None
+    if (not isinstance(site, dict) or set(site) != {"file", "line"}
+            or not isinstance(site["file"], str) or not os.path.isabs(site["file"])
+            or "\0" in site["file"] or type(site["line"]) is not int
+            or not 1 <= site["line"] <= 0x7fffffff):
+        raise ValueError("invalid interpreter probe caller")
+    path = Path(site["file"])
+    if path not in sources.digests:
+        return None
+    location = sources.location(site["file"], site["line"])
+    name = os.path.relpath(path, sources.root)
+    if path.suffix.lower() in (".ny", ".matrix", ".mat"):
+        return dict(file=name, line=site["line"])
+    if (location["op"] in ("call", "invoke") and location["line"] == site["line"]
+            and sources.graph_digests.get(location["file"]) == sources.digests[path]
+            and len(sources.graphs[site["file"]]._functions.get(location["function"], ())) == 1):
+        return dict(file=name, function=location["function"], id=location["id"])
+    return None
 
 
 def _focused(event, focus):
@@ -490,6 +514,8 @@ def _watch(project, emit, argv, cancelled, requests):
             mode = ["--live-profile-counts" if project.args.profile == "counts" else "--live-profile"]
         if project.args.probe_stream:
             mode.append("--live-probe-stream")
+            if project.args.probe_caller:
+                mode.append("--live-probe-caller")
         elif project.args.probe_hits > 1:
             mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
@@ -543,6 +569,8 @@ def _watch(project, emit, argv, cancelled, requests):
                         if kind == "ready":
                             if event.get("probe_stream", False) is not project.args.probe_stream:
                                 raise ValueError("interpreter did not confirm the requested probe_stream")
+                            if event.get("probe_caller", False) is not project.args.probe_caller:
+                                raise ValueError("interpreter did not confirm the requested probe_caller")
                             hits = event.get("probe_hits", 1)
                             if type(hits) is not int or hits != project.args.probe_hits:
                                 raise ValueError("interpreter did not confirm the requested probe_hits")
@@ -577,6 +605,7 @@ def _watch(project, emit, argv, cancelled, requests):
                             sent = incoming = None
                         if kind in ("ready", "applied", "rerun"):
                             waiting = False
+                            sent_callers = set()
                         elif kind == "waiting":
                             waiting = True
                         builds.observe(event)
@@ -593,6 +622,19 @@ def _watch(project, emit, argv, cancelled, requests):
                         if kind == "probe":
                             if project.args.probe_stream and (not bound[1] or event.get("line") != bound[1]):
                                 raise ValueError("unexpected live probe position")
+                            if ("caller" in event) != project.args.probe_caller:
+                                raise ValueError("unexpected interpreter probe caller field")
+                            if project.args.probe_caller:
+                                raw = event["caller"]
+                                caller = event["caller"] = _caller(raw, sources)
+                                if caller and "id" in caller:
+                                    # Send the positional bindings once per executed call site
+                                    # per run. Use the indexed bytes of the accepted revision.
+                                    site = (raw["file"], raw["line"])
+                                    if site not in sent_callers:
+                                        from .causes import argument_sources
+                                        event["_caller_inputs"] = argument_sources(sources.graphs[raw["file"]], caller)
+                                        sent_callers.add(site)
                             _focused(event, bound[2])
                         emit(event)
                 if writes:
@@ -706,6 +748,10 @@ def main(argv=None):
     args.probe_stream = args.events_fd is not None and stream is not None
     if args.probe_stream and (stream != "1" or args.probe_hits != 1 or args.events is not None):
         parser.error("probe_stream requires a private SDK session without --events or repeated sampling")
+    caller = os.environ.pop("NIL_HIVE_PROBE_CALLER", None)
+    args.probe_caller = args.events_fd is not None and caller is not None
+    if args.probe_caller and (caller != "1" or not args.probe_stream or not args.profile):
+        parser.error("probe_caller requires probe_stream and profile")
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:

@@ -14,7 +14,8 @@ from .regression import (LINE_SCHEMA, TRACE_SCHEMA, MAX_FRAMES, MAX_REPORT_BYTES
                          ProbeMismatch, _selection, _trace_target, capture_lines, capture_probes,
                          capture_trace, compare_probes, validate_probes)
 from .session import LiveSession
-from .visits import MAX_DIFFERENCES, VISIT_SCHEMA, capture_visits, compare_visits, validate_visits
+from .visits import (CALLER_SCHEMA, MAX_DIFFERENCES, VISIT_SCHEMAS, capture_visits,
+                     compare_visits, validate_visits)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -56,7 +57,7 @@ def _reference(path):
     except RecursionError:
         raise ValueError("probe reference nesting is too deep") from None
     check(report)
-    if isinstance(report, dict) and report.get("schema") == VISIT_SCHEMA:
+    if isinstance(report, dict) and report.get("schema") in VISIT_SCHEMAS:
         validate_visits(report)
     else:
         validate_probes(report)
@@ -64,6 +65,8 @@ def _reference(path):
 
 
 def _trace_options(parser, args):
+    if args.explain and not (args.all_visits and args.probe):
+        parser.error("--explain requires --all-visits and --probe FILE FUNCTION ID")
     if args.max_differences is not None:
         if not args.all_visits or not args.against or not 0 <= args.max_differences <= MAX_DIFFERENCES:
             parser.error(f"--max-differences requires --all-visits --against and a limit of 0..{MAX_DIFFERENCES}")
@@ -94,7 +97,7 @@ def _trace_options(parser, args):
 
 
 def _summary(report):
-    if report["schema"] == VISIT_SCHEMA:
+    if report["schema"] in VISIT_SCHEMAS:
         rows = report["frames"]
         counts = [row["probe_count"] for row in rows]
         return dict(schema="nil.visits-summary.v1", frames=len(rows), counts=counts, visits=sum(counts),
@@ -139,6 +142,8 @@ def main(argv=None, *, sdk=None, prog=None):
     coverage.add_argument("--hits", type=int, help="retain the first 2..128 visits per frame at one site (default 8 in traces)")
     coverage.add_argument("--all-visits", action="store_true",
                           help="fingerprint every visit to one site, up to 65536 per frame")
+    parser.add_argument("--explain", action="store_true",
+                        help="record direct callers and trace changed graph inputs with --all-visits --probe")
     parser.add_argument("--max-differences", type=int, metavar="N",
                         help="keep 0..128 differences with --all-visits --against (default 8), count all")
     parser.add_argument("--frames", type=int, help="trace one site for 1..120 consecutive runs after warmup")
@@ -187,9 +192,11 @@ def main(argv=None, *, sdk=None, prog=None):
     try:
         # Check the saved data before running even the warmup frame.
         reference = _reference(args.against) if args.against else None
-        if reference and (reference["schema"] == VISIT_SCHEMA) != args.all_visits:
+        if reference and (reference["schema"] in VISIT_SCHEMAS) != args.all_visits:
             parser.error("choose the same --all-visits mode as the reference")
-        if reference and (reference["schema"] in (TRACE_SCHEMA, VISIT_SCHEMA)) != (trace is not None):
+        if reference and (reference["schema"] == CALLER_SCHEMA) != args.explain:
+            parser.error("choose the same --explain mode as the reference")
+        if reference and (reference["schema"] in (TRACE_SCHEMA, *VISIT_SCHEMAS)) != (trace is not None):
             parser.error("choose the same trace or sweep mode as the reference")
         if reference and trace:
             if (trace != reference["target"] or reference.get("hit_limit") != args.hits
@@ -209,7 +216,7 @@ def main(argv=None, *, sdk=None, prog=None):
                          args=argv[cut + 1:], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          wait_for_fix=False, profile="counts", stdout_limit=_rerun.MAX_STDOUT,
                          probe_limit=args.probe_limit or 32, probe_hits=args.hits or 1,
-                         probe_stream=args.all_visits) as vm:
+                         probe_stream=args.all_visits, probe_caller=args.explain) as vm:
             vm.wait(timeout=args.timeout)
             mark = vm.checkpoint(*args.state, timeout=args.timeout) if args.state else None
             if args.all_visits and reference is not None:

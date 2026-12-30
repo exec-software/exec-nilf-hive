@@ -26,6 +26,7 @@ from types import MappingProxyType
 
 from . import _rerun
 from .editor import Source, _sdk_root
+from .regression import _trace_target
 
 _RUN = """import sys,runpy
 sys.path.insert(0,sys.argv.pop(1))
@@ -72,6 +73,19 @@ def _decode_event(line):
     raise LiveError({"message": "malformed JSON event on the live SDK channel"})
 
 
+def _valid_caller(value):
+    """A portable site uses the same normalized names and IDs as a trace target."""
+    if value is None:
+        return True
+    if not isinstance(value, dict) or not isinstance(value.get("file"), str):
+        return False
+    probe = None if "line" in value else (value.get("function"), value.get("id"))
+    try:
+        return _trace_target(value["file"], value.get("line"), probe) == value
+    except ValueError:
+        return False
+
+
 class LiveSession:
     """Launch directly with entry=... or through Djinn with project=....
 
@@ -82,7 +96,9 @@ class LiveSession:
     the waiting event reports the total probe_count. Alternatively set
     probe_stream=True and use consume_probes() to process every visit
     without retaining previews. A run above 65,536 visits fails at the
-    waiting boundary. state holds the migration receipt from the last
+    waiting boundary. Set probe_caller=True with streaming and profiling
+    to receive the direct call site on each probe, or None if unavailable.
+    state holds the migration receipt from the last
     accepted code revision, when present.
     probe_limit bounds upstream nodes and edges separately (1..128, default 8)
     for every graph probe, including probes selected on later runs.
@@ -97,7 +113,8 @@ class LiveSession:
     def __init__(self, entry=None, *, project=None, djinn=None, sdk=None, source=None,
                  probe=None, line=None, includes=(), args=(), wait_for_fix=True, profile=False,
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
-                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False, _buffered=False):
+                 probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False,
+                 probe_caller=False, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -140,6 +157,9 @@ class LiveSession:
 
         if type(profile) is not bool and not (type(profile) is str and profile == "counts"):
             raise TypeError("profile must be a boolean or 'counts'")
+        if type(probe_caller) is not bool or (probe_caller and not (probe_stream and profile)):
+            raise ValueError("probe_caller must be a boolean and requires probe_stream and profile")
+        self._probe_caller = probe_caller
         if origins is not None and not profile:
             raise ValueError("origins require profile=True or 'counts'")
         self._profiling = profile
@@ -171,6 +191,9 @@ class LiveSession:
         env.pop("NIL_HIVE_PROBE_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_HITS_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_STREAM", None)
+        env.pop("NIL_HIVE_PROBE_CALLER", None)
+        if probe_caller:
+            env["NIL_HIVE_PROBE_CALLER"] = "1"
         if probe_stream:
             env["NIL_HIVE_PROBE_STREAM"] = "1"
         elif probe_hits > 1:
@@ -247,6 +270,11 @@ class LiveSession:
         return self._probe_stream
 
     @property
+    def probe_caller(self):
+        """Whether each streamed probe includes its immediate call site."""
+        return self._probe_caller
+
+    @property
     def probes(self):
         """The current run's retained hits in execution order."""
         return tuple(self._probes)
@@ -316,6 +344,8 @@ class LiveSession:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_hits"})
                 if event.get("probe_stream", False) is not self._probe_stream:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_stream"})
+                if event.get("probe_caller", False) is not self._probe_caller:
+                    raise LiveError({"message": "live SDK host did not confirm the requested probe_caller"})
                 if event.get("stdout_limit") != self._stdout_limit:
                     raise LiveError({"message": "live SDK host did not confirm the requested stdout limit"})
                 self._cooperative = event.get("cooperative")
@@ -385,6 +415,8 @@ class LiveSession:
                     elif slot["type"] == "f64":
                         slot["value"] = float(slot["value"])
         elif kind == "probe":
+            if ("caller" in event) != self._probe_caller or not _valid_caller(event.get("caller")):
+                raise LiveError({"message": "invalid or missing live probe caller"})
             limit = _rerun.MAX_PROBE_STREAM if self._probe_stream else self._probe_hits
             hit = event.get("hit", 1 if limit == 1 else None)
             if (self._at_boundary or type(hit) is not int or hit != self._probe_count + 1
