@@ -465,8 +465,8 @@ The NIL checker validates the target and instruction template.
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.
 An embedded quote, backslash or newline needs no source-language escape.
-The wire preserves arbitrary bytes, including NUL. Native NIL text still
-has a NUL restriction. For binary I/O use the standard library's byte APIs.
+The wire, VM, hosted JIT and linked programs preserve arbitrary bytes,
+including NUL. For binary I/O use the standard library's byte APIs.
 
 The `hive.hvb` module constructs binary syntax trees. For example,
 `markup("<p>", ref("message"), "</p>")` uses that module's identifier
@@ -1933,8 +1933,8 @@ program = unit(module("counter"), frames, main)
 ```
 
 The declaration accepts `i32`, `i64`, `u8`, `f64`, `bool` and `text`.
-Text can contain arbitrary bytes in HVB and the VM. The native text ABI
-rejects embedded NUL. Graph instructions `get_global` (0x76) and
+Hosted execution preserves the entire text value, including bytes after
+a NUL. Freestanding text still excludes NUL. Graph instructions `get_global` (0x76) and
 `set_global` (0x77) refer to a declaration in the same module by its
 unqualified name. `Source.node()` reports that name in `target`.
 
