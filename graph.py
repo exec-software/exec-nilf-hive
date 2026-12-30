@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import math
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
+from inspect import isasyncgenfunction, iscoroutinefunction, isgeneratorfunction
 from pathlib import Path
 from struct import pack
 
@@ -130,6 +132,31 @@ class Value:
     def store(self, value): self.graph.store(self, value)
     def method(self, name, *args): return self.graph._call("g_method", name, args, self)
     def invoke(self, name, *args): self.graph._call("g_do_method", name, args, self)
+
+
+class _Span:
+    """A decorator emits immediately. A with block exposes the same symbolic index."""
+
+    def __init__(self, block):
+        self._block = block
+        self._entered = False
+
+    def __enter__(self):
+        if self._entered:
+            raise RuntimeError("span block already used")
+        self._entered = True
+        return self._block.__enter__()
+
+    def __exit__(self, *args):
+        return self._block.__exit__(*args)
+
+    def __call__(self, body):
+        if (not callable(body) or iscoroutinefunction(body) or isgeneratorfunction(body)
+                or isasyncgenfunction(body)):
+            raise TypeError("span requires a synchronous loop body")
+        with self as index:
+            if body(index) is not None:
+                raise TypeError("span body must return None. Use ret() for a NIL return")
 
 
 class Graph:
@@ -388,7 +415,9 @@ class Graph:
     def set_field(self, obj, name, v):
         self._emit("g_set_field", self._use(obj), field(name), self._use(v), effect=True, value=False)
 
-    def _region(self, body, *, needs_yield=False, fault_type=None):
+    @contextmanager
+    def _region_state(self, *, needs_yield=False):
+        """Give callbacks and inline builders the same lexical and effect boundaries."""
         outer = self._records, self._active, self._effect, self._done, self._exits
         loops, choosing, fault = self._loop_breaks, self._choosing, self._fault
         self._records, self._active = bytearray(), self._active.copy()
@@ -396,6 +425,13 @@ class Graph:
         if needs_yield:
             self._loop_breaks, self._choosing = [], True
         try:
+            yield
+        finally:
+            self._records, self._active, self._effect, self._done, self._exits = outer
+            self._loop_breaks, self._choosing, self._fault = loops, choosing, fault
+
+    def _region(self, body, *, needs_yield=False, fault_type=None):
+        with self._region_state(needs_yield=needs_yield):
             if fault_type is not None:
                 self._fault = self._emit("g_handler", field(fault_type), effect=True)
                 value = body(self._fault)
@@ -406,9 +442,6 @@ class Graph:
                     raise TypeError("choice arm must return a value")
                 self._emit("g_yield", self._use(value), effect=True, value=False)
             return node(OP["g_region"], self._records), bool(self._done or self._exits)
-        finally:
-            self._records, self._active, self._effect, self._done, self._exits = outer
-            self._loop_breaks, self._choosing, self._fault = loops, choosing, fault
 
     def attempt(self, body, handlers=(), cleanup=None):
         """Trace an attempt with ordered (type or None, handler) pairs and optional cleanup."""
@@ -497,6 +530,12 @@ class Graph:
 
     def loop(self, body, *, hoist_literals=False):
         """Optionally bind implicit integer and Boolean constants before this loop."""
+        with self._loop(hoist_literals):
+            if body is not None:
+                body()
+
+    @contextmanager
+    def _loop(self, hoist_literals):
         if type(hoist_literals) is not bool:
             raise TypeError("hoist_literals must be a boolean")
         outer = self._loop_literals
@@ -504,7 +543,9 @@ class Graph:
             self._loop_literals = bytearray(), {}
         self._loop_breaks.append(False)
         try:
-            region, _ = self._region(body)
+            with self._region_state():
+                yield
+                region = node(OP["g_region"], self._records)
             if self._loop_literals is not outer:
                 self._records.extend(self._loop_literals[0])
             self._emit("g_loop", region, effect=True, value=False)
@@ -512,6 +553,68 @@ class Graph:
         finally:
             self._loop_literals = outer
             self._loop_breaks.pop()
+
+    def span(self, start, stop=None, step=1, *, hoist_literals=False):
+        """Trace one half-open signed i32 loop. Only NIL iterates at runtime."""
+        if stop is None:
+            start, stop = 0, start
+        if type(hoist_literals) is not bool:
+            raise TypeError("hoist_literals must be a boolean")
+        if type(step) is not int:
+            raise TypeError("span step must be a constant integer")
+        if not step or not -(1 << 31) <= step < (1 << 31):
+            raise ValueError("span step must be a nonzero i32")
+        for value in (start, stop):
+            if isinstance(value, Value):
+                self._use(value)  # Verify ownership before emitting either bound.
+            elif type(value) is not int:
+                raise TypeError("span bounds must be integers or graph values")
+            elif not -(1 << 31) <= value < (1 << 31):
+                raise ValueError("span bound outside i32")
+        # The last possible iteration is one below (or above) the
+        # exclusive bound. Only a multi-step overshoot can wrap an i32.
+        guard = abs(step) > 1
+        if guard and type(stop) is int:
+            last = stop - 1 if step > 0 else stop + 1
+            guard = not -(1 << 31) <= last + step < (1 << 31)
+        return _Span(self._span(start, stop, step, hoist_literals, guard))
+
+    @contextmanager
+    def _span(self, start, stop, step, hoist_literals, guard):
+        # An interrupted host block must not leave a counter, a hoisted
+        # constant or a return marker in the enclosing graph. Retire IDs
+        # permanently so a leaked handle cannot alias a later instruction.
+        first, offset, effect = self._next, len(self._records), self._effect
+        returns = self._returns_value, self._returns_void
+        if self._loop_literals is not None:
+            prefix, pool = self._loop_literals
+            mark = len(prefix)
+        try:
+            cursor = self.cell(start)
+            with self._loop(hoist_literals):
+                index = cursor.read()
+                self.break_if(index >= stop if step > 0 else index <= stop)
+                yield index
+                if not (self._done or self._exits):
+                    following = index + step
+                    if guard:
+                        self.break_if(following <= index if step > 0 else following >= index)
+                    cursor.store(following)
+        except BaseException:
+            del self._records[offset:]
+            self._effect = effect
+            self._returns_value, self._returns_void = returns
+            self._active = {key for key in self._active if key < first}
+            if self._literals is not None:
+                self._literals = {k: v for k, v in self._literals.items() if v < first}
+            if self._locations is not None:
+                for key in range(first, self._next):
+                    self._locations[1].pop(key, None)
+            if self._loop_literals is not None:
+                del prefix[mark:]
+                for key in [k for k, v in pool.items() if v >= first]:
+                    del pool[key]
+            raise
 
     def break_if(self, test):
         if not self._loop_breaks:
