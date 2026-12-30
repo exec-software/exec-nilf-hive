@@ -10,6 +10,7 @@ from . import arithmetic
 from .regression import _json
 
 _MAX_CALLS = 8
+_MAX_RECORDS = 32
 _MAX_GROUPS = 4096
 _MAX_NODES = 256
 _MAX_INPUTS = 1024
@@ -21,16 +22,20 @@ def _scalar(value):
             or type(value) is float and math.isfinite(value))
 
 
-def _check_wire(rows, locations):
+def _check_wire(rows, locations, *, depth=1):
     if not isinstance(rows, list) or len(rows) != len(locations) - 1:
         raise ValueError("Invalid completed caller count")
-    for row, owner in zip(rows, locations):
-        if (not isinstance(row, list) or len(row) > _MAX_CALLS
-                or (row and (not owner or not owner["file"].endswith(".hvb")))):
+    fields = {"line", "file", "return_line", "value", "numbers"}
+    if depth > 1:
+        fields.add("children")
+
+    def check(row, levels, budget):
+        if not isinstance(row, list) or len(row) > min(_MAX_CALLS, budget) or (row and not levels):
             raise ValueError("Invalid completed call list")
+        budget -= len(row)
         seen = set()
         for item in row:
-            if (not isinstance(item, dict) or set(item) != {"line", "file", "return_line", "value", "numbers"}
+            if (not isinstance(item, dict) or set(item) != fields
                     or not isinstance(item["file"], str) or not os.path.isabs(item["file"])
                     or not item["file"].endswith(".hvb") or "\0" in item["file"]
                     or len(item["file"].encode()) > 16384
@@ -43,9 +48,17 @@ def _check_wire(rows, locations):
                 if (not isinstance(name, str) or "\0" in name or not 1 <= len(name.encode()) <= 128
                         or not _scalar(number)):
                     raise ValueError("Invalid completed call number")
+            if depth > 1:
+                budget = check(item["children"], levels - 1, budget)
+        return budget
+
+    for row, owner in zip(rows, locations):
+        if row and (not owner or not owner["file"].endswith(".hvb")):
+            raise ValueError("Invalid completed caller")
+        check(row, depth, _MAX_RECORDS)
 
 
-def _plan(sources, owner, site, item, candidates):
+def _plan(sources, owner, site, item, candidates, *, chains):
     from .causes import _MAX_ARGUMENTS, argument_sources
     from .live import _caller
 
@@ -70,35 +83,38 @@ def _plan(sources, owner, site, item, candidates):
         return None
     root, = branch["inputs"]
     location = dict(file=os.path.relpath(item["file"], sources.root), function=ret["function"], id=ret["id"])
-    nodes = arithmetic.plan(graph, location, roots=[root])
+    nodes = arithmetic.plan(graph, location, roots=[root], chains=chains)
     if not nodes or nodes[0][1][0] != root:
         return None
     return dict(call=call["id"], site=location, root=root, inputs=args), nodes
 
 
-def resolve(rows, locations, sites, numbers, sources, plans):
-    """Keep only consumed results, by call node, never by callee name or value."""
-    _check_wire(rows, locations)
-    result = []
+def resolve(rows, locations, sites, numbers, sources, plans, *, depth=1):
+    """Keep only consumed results in the activation that actually used them."""
+    _check_wire(rows, locations, depth=depth)
+    chains = depth > 1
     remaining = _MAX_NODES
     inputs_left = _MAX_INPUTS
-    for row, owner, site, values in zip(rows, locations, sites[:-1], numbers):
+
+    def match(row, file, line, site, values, parent_plan):
+        nonlocal remaining, inputs_left
         matches = []
-        result.append(matches)
         if not row or "id" not in site:
-            continue
-        file, line = owner["file"], owner["line"]
-        candidates = set(sources.graphs[file]._graph(site["function"])[site["id"]]["inputs"])
-        candidates.update(node[0] for _, node in plans[(file, line)] if node[1] == "opaque")
+            return matches
+        if chains:
+            candidates = {node[0] for _, node in parent_plan if node[1] == "call"}
+        else:
+            candidates = set(sources.graphs[file]._graph(site["function"])[site["id"]]["inputs"])
+            candidates.update(node[0] for _, node in parent_plan if node[1] == "opaque")
         for item in row:
             key = ("return", file, line, item["line"], item["file"], item["return_line"])
             if key not in plans:
-                plans[key] = _plan(sources, file, site, item, candidates)
+                plans[key] = _plan(sources, file, site, item, candidates, chains=chains)
             if not plans[key]:
                 continue
             info, nodes = plans[key]
-            # Confirm the actual return word survived in this activation.
-            # The spelling distinguishes signed zero and integer vs double.
+            # A call can share both its return instruction and numeric value
+            # with a sibling. Match the stored result at this exact site.
             value = item["value"]
             if (len(nodes) > remaining or len(info["inputs"]) > inputs_left
                     or _json(values.get(f'__hvb_{info["call"]}')) != _json(value)):
@@ -107,22 +123,44 @@ def resolve(rows, locations, sites, numbers, sources, plans):
             name = nodes[0][0]
             if name in bindings and _json(bindings[name]) != _json(value):
                 continue
-            observed = arithmetic.observe(nodes, {**bindings, name: value})
-            matches.append(dict(info, nodes=observed))
+            bindings = {**bindings, name: value}
+            result = dict(info, nodes=arithmetic.observe(nodes, bindings))
             remaining -= len(nodes)
             inputs_left -= len(info["inputs"])
+            if chains:
+                result["children"] = match(item["children"], item["file"], item["return_line"],
+                                           info["site"], bindings, nodes)
+            matches.append(result)
         matches.sort(key=lambda item: item["call"])
-    return result
+        return matches
+
+    return [match(row, loc["file"], loc["line"], site, values, plans.get((loc["file"], loc["line"]), ()))
+            for row, loc, site, values in zip(rows, locations, sites[:-1], numbers)]
 
 
-def _valid_group(group, *, live):
+def _walk(group):
+    for record in group:
+        yield record
+        if "children" in record:
+            yield from _walk(record["children"])
+
+
+def _valid_group(group, *, live, depth=1, parent=None, level=1, budget=None):
     from .causes import _valid_inputs
     from .session import _valid_caller
-    if not isinstance(group, list) or len(group) > _MAX_CALLS:
+    if budget is None:
+        budget = [_MAX_RECORDS]
+    if not isinstance(group, list) or len(group) > min(_MAX_CALLS, budget[0]) or (group and level > depth):
         return False
+    budget[0] -= len(group)
+    fields = {"call", "site", "root", "inputs", "nodes"}
+    if depth > 1:
+        fields.add("children")
+        observed = {n[0]: n for n in parent}
+        definitions = {n[0]: n[4 if live else 1] for n in parent}
     last = 0
     for item in group:
-        if (not isinstance(item, dict) or set(item) != {"call", "site", "root", "inputs", "nodes"}
+        if (not isinstance(item, dict) or set(item) != fields
                 or not arithmetic._key(item["call"]) or item["call"] <= last
                 or not arithmetic._key(item["root"]) or not _valid_caller(item["site"])
                 or not item["site"] or "id" not in item["site"]
@@ -131,7 +169,7 @@ def _valid_group(group, *, live):
         last = item["call"]
         nodes = item["nodes"]
         if live:
-            if not nodes or not arithmetic.valid_observation(nodes) or nodes[0][-1] is None:
+            if not nodes or not arithmetic.valid_observation(nodes, chains=depth > 1) or nodes[0][-1] is None:
                 return False
         else:
             if not isinstance(nodes, list) or not 1 <= len(nodes) <= arithmetic._MAX_NODES:
@@ -144,19 +182,49 @@ def _valid_group(group, *, live):
                 seen.add(node[0])
         if nodes[0][0] != item["root"]:
             return False
+        if depth > 1:
+            # All argument IDs in this group belong to the same activation.
+            # A repeated ID must describe one producer, including when it is
+            # also present in the parent's arithmetic plan.
+            for key, digest, *_ in item["inputs"]:
+                if definitions.setdefault(key, digest) != digest:
+                    return False
+            source = observed.get(item["call"])
+            if source is None or (live and (source[1] != "call" or source[5] != nodes[0][5])):
+                return False
+            if not live and source[1] is None:
+                return False
+            if not _valid_group(item["children"], live=live, depth=depth, parent=nodes,
+                                level=level + 1, budget=budget):
+                return False
         if any(row[0] > len(item["inputs"]) for row in nodes if row[4 if live else 1] is None):
             return False
     return True
 
 
-def valid_event(event):
+def valid_event(event, *, depth=1):
     rows = event.get("_returns")
     sites = [event["caller"], *event["ancestors"]]
     return (isinstance(rows, list) and len(rows) == len(sites) - 1
-            and all(_valid_group(row, live=True) and (not row or (site and "id" in site))
-                    for row, site in zip(rows, sites))
-            and sum(len(item["nodes"]) for row in rows for item in row) <= _MAX_NODES
-            and sum(len(item["inputs"]) for row in rows for item in row) <= _MAX_INPUTS)
+            and all(_valid_group(row, live=True, depth=depth, parent=event["_arithmetic"][i])
+                    and (not row or (site and "id" in site)) for i, (row, site) in enumerate(zip(rows, sites)))
+            and sum(len(item["nodes"]) for row in rows for item in _walk(row)) <= _MAX_NODES
+            and sum(len(item["inputs"]) for row in rows for item in _walk(row)) <= _MAX_INPUTS)
+
+
+def _identity(group):
+    # The same calls at a different nesting or on another return branch
+    # form a distinct group even when the visible values agree.
+    return tuple((r["call"], r["site"]["file"], r["site"]["function"], r["site"]["id"],
+                  _identity(r.get("children", ()))) for r in group)
+
+
+def _definition(item):
+    result = dict(item, inputs=[arg[:2] for arg in item["inputs"]],
+                  nodes=[[n[0], n[4]] for n in item["nodes"]])
+    if "children" in item:
+        result["children"] = [_definition(child) for child in item["children"]]
+    return result
 
 
 class Groups:
@@ -171,10 +239,8 @@ class Groups:
         if not group:
             column.extend(_CODE.pack(0))
             return
-        records = [dict(item, inputs=[arg[:2] for arg in item["inputs"]],
-                        nodes=[[n[0], n[4]] for n in item["nodes"]]) for item in group]
-        key = (owner, tuple((r["call"], r["site"]["file"], r["site"]["function"], r["site"]["id"])
-                            for r in records))
+        records = [_definition(item) for item in group]
+        key = (owner, _identity(records))
         if key not in self.index:
             if len(self.table) >= _MAX_GROUPS:
                 raise ValueError("More than 4096 distinct return groups")
@@ -195,28 +261,58 @@ def validate_table(report):
     for row in table:
         if (not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int
                 or not 1 <= row[0] <= len(report["caller_table"])
-                or not row[1] or not _valid_group(row[1], live=False)):
+                or not row[1] or not _valid_group(row[1], live=False, depth=report.get("return_depth", 1),
+                                                 parent=report["calculation_table"][row[0] - 1])):
             raise ValueError("Invalid completed return group")
         site = report["caller_table"][row[0] - 1]
         candidates = {key for key, digest in site["inputs"] if digest is not None}
         candidates.update(key for key, digest in report["calculation_table"][row[0] - 1] if digest is not None)
-        key = (row[0], tuple((r["call"], r["site"]["file"], r["site"]["function"], r["site"]["id"])
-                             for r in row[1]))
+        key = (row[0], _identity(row[1]))
         if key in seen or any(r["call"] not in candidates for r in row[1]):
             raise ValueError("Duplicate or unrelated completed return group")
         seen.add(key)
+
+
+def _layout(group, parent):
+    """Locate the required root words relative to the owning activation."""
+    # Each v6 root aliases the corresponding call value of its parent.
+    # Resolve offsets once per dictionary group, outside the visit loop.
+    offset = len(parent)
+    roots = set()
+    inputs = nodes = 0
+
+    def add(items, positions):
+        nonlocal offset, inputs, nodes
+        for item in items:
+            inputs += len(item["inputs"])
+            nodes += len(item["nodes"])
+            if "children" in item:
+                root = positions[item["call"]]
+                local = {item["root"]: root}
+                for key, _ in item["nodes"][1:]:
+                    local[key] = offset
+                    offset += 1
+                add(item["children"], local)
+            else:
+                root = offset
+                offset += len(item["nodes"])
+            roots.add(root)
+
+    add(group, {key: i for i, (key, _) in enumerate(parent)})
+    return offset - len(parent), roots, inputs, nodes
 
 
 def validate_frame(report, row, codes, used, widths):
     paths, groups = report["caller_paths"], report["return_table"]
     slots = sum(len(paths[k - 1]) - 1 for k, in _CODE.iter_unpack(codes) if k)
     column = arithmetic._decode(row["returns"], slots * _CODE.size)
-    lengths = [0] + [sum(len(r["nodes"]) for r in group) for _, group in groups]
+    layouts = [(0, (), 0, 0)] + [_layout(group, report["calculation_table"][owner - 1])
+                                 for owner, group in groups]
     total = 0
     for index, in _CODE.iter_unpack(column):
-        if index >= len(lengths):
+        if index >= len(layouts):
             raise ValueError("Invalid completed return index")
-        total += lengths[index]
+        total += layouts[index][0]
     raw = arithmetic.validate_frame(widths, row, codes, total)
     word = arithmetic._word(row)
     entries = _CODE.iter_unpack(column)
@@ -226,6 +322,7 @@ def validate_frame(report, row, codes, used, widths):
             continue
         width = inputs = 0
         for owner in paths[code - 1][:-1]:
+            start = offset
             offset += len(report["calculation_table"][owner - 1]) * word.size
             index, = next(entries)
             if not index:
@@ -233,13 +330,11 @@ def validate_frame(report, row, codes, used, widths):
             if index > len(used) + 1 or groups[index - 1][0] != owner:
                 raise ValueError("Invalid completed return index")
             used.add(index)
-            width += lengths[index]
-            for item in groups[index - 1][1]:
-                inputs += len(item["inputs"])
-                # An unavailable root cannot prove a completed call. Only
-                # non-root operands can have missing numeric observations.
-                if word.unpack_from(raw, offset)[0] == 0:
-                    raise ValueError("Missing completed return result")
-                offset += len(item["nodes"]) * word.size
+            length, roots, ninputs, nodes = layouts[index]
+            inputs += ninputs
+            width += nodes
+            if any(word.unpack_from(raw, start + k * word.size)[0] == 0 for k in roots):
+                raise ValueError("Missing completed return result")
+            offset += length * word.size
         if width > _MAX_NODES or inputs > _MAX_INPUTS:
             raise ValueError("Excessive completed return evidence")
