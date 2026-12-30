@@ -1,13 +1,17 @@
 """Emit a Hivemind program that builds a second graph in the NIL runtime."""
 
 from pathlib import Path
-from hive import annotation, call, current, fn, link, module, show, unit
+from hive import annotation, call, fn, link, module, show, unit
+
+
+@fn(annotations=[annotation("kernel", "build_adjust")])
+def adjust(x, k):
+    return x * k + k
 
 
 @fn(annotations=[annotation("signature", "layout"), annotation("kernel", "build_cost")])
 def cost(x):
-    k = current()(2)
-    return x * k + k
+    return adjust(x, 2)
 
 
 @fn
@@ -21,4 +25,4 @@ def main():
 
 if __name__ == "__main__":
     Path("author.hvb").write_bytes(unit(module("author"), link("nil.std.hive"),
-                                        link("snapshots"), cost, main))
+                                        link("snapshots"), adjust, cost, main))

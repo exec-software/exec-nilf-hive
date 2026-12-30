@@ -24,10 +24,14 @@ source on the VM and LLVM native. In Ny, the computation looks like this.
 ```ny
 import nil.std.hive
 
+@kernel(build_adjust)
+fn adjust(x: i32, k: i32) -> i32
+    return x * k + k
+end fn
+
 @kernel(build_cost)
 fn cost(x: i32) -> i32
-    let k = 2
-    return x * k + k
+    return adjust(x, 2)
 end fn
 
 fn build() -> array<u8>
@@ -39,7 +43,8 @@ end fn
 ```
 
 Calling `cost(5)` still gives 12. The exported graph returns 42 for the
-same input. Reusing `k` makes one edit affect both operands. Two separate
+same input. The builder expands `adjust` into the caller. Reusing `k`
+makes one edit affect both operands. Two separate
 literal nodes with the same number would make the lookup ambiguous.
 
 In Matrix write `note kernel with build-cost`. A Hivemind graph author
@@ -47,7 +52,11 @@ uses `@fn(annotations=[annotation("kernel", "build_cost")])`, and a tree
 author can attach the same annotation with `hvb.decorate`. Import
 `nil.std.hive` in the generated module. The [kernel decision](docs/adr/0036-kernel-authors.md)
 explains the restrictions on arithmetic, predicates and strict selection.
-The Python builder continues to cover the full graph vocabulary.
+A direct positional call to another kernel in the same module expands
+into the current graph. Use `hive_graph_of(result)` to add constants or
+reuse inputs after a generated builder returns. Capture the original
+bytes before extending it. The Python builder continues to cover the
+full graph vocabulary.
 
 ### Author hooks and cleanup
 
@@ -564,6 +573,26 @@ Pass bytes to match arbitrary text payloads. A query returns IDs only.
 that case inspect the IDs and use `edit` to choose an explicit target.
 To publish a successful edit, use `candidate.save()` or pass the candidate
 to a live session's `apply` method.
+
+To [replace a complete graph](docs/adr/0037-graph-replacement.md), supply
+one bare declaration with the same interface. For example, a NIL tool
+can emit a replacement with `hive_inline` and a live client can try it
+without saving over the source.
+
+```python
+from pathlib import Path
+
+source = live.source("main.hvb")
+original = source.graph_declaration("blend")
+candidate = source.replace_graph("blend", Path("moon.hvb").read_bytes())
+assert source.same_except(candidate, "blend")
+live.push("main.hvb", candidate)
+```
+
+The SDK validates the new graph in the original module before returning
+a candidate. Graph IDs belong to the replacement. Query them again before
+using a probe or changing an operand. Restore the previous generation
+through the live buffer or pass `original` to `replace_graph` again.
 
 `probe` compiles a fresh debug artifact and reads the VM immediately before
 the selected instruction. Probe a consumer to see a producer's result.

@@ -2,11 +2,15 @@ book author
 read nil.std.hive
 read snapshots
 
+note kernel with build-adjust
+adjust receives x as override integer, k as override integer returns override integer begin paragraph
+    give x times k plus k
+end paragraph
+
 note signature with layout
 note kernel with build-cost
 cost receives x as override integer returns override integer begin paragraph
-    value k is 2
-    give x times k plus k
+    give adjust with x, 2
 end paragraph
 
 main returns override integer begin paragraph
