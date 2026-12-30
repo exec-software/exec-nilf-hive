@@ -6,6 +6,7 @@ import hashlib
 import re
 
 from . import _rerun, arithmetic, returns
+from .session import MAX_RETURN_DEPTH
 from .causes import Callers, decode_callers, topology, validate_callers, validate_paths
 from .regression import (MAX_FRAMES, MAX_REPORT_BYTES, _check_line, _frame, _json,
                          _state, _trace_key, _trace_setup, _trace_shape, _trace_target)
@@ -15,7 +16,9 @@ CALLER_SCHEMA = "nil.visits.v2"
 PATH_SCHEMA = "nil.visits.v3"
 ARITHMETIC_SCHEMA = "nil.visits.v4"
 RETURN_SCHEMA = "nil.visits.v5"
-CALCULATED_SCHEMAS = (ARITHMETIC_SCHEMA, RETURN_SCHEMA)
+CHAIN_SCHEMA = "nil.visits.v6"
+RETURN_SCHEMAS = (RETURN_SCHEMA, CHAIN_SCHEMA)
+CALCULATED_SCHEMAS = (ARITHMETIC_SCHEMA, *RETURN_SCHEMAS)
 EXPLAINED_SCHEMAS = (CALLER_SCHEMA, PATH_SCHEMA, *CALCULATED_SCHEMAS)
 VISIT_SCHEMAS = (VISIT_SCHEMA, *EXPLAINED_SCHEMAS)
 MAX_DIFFERENCES = 128
@@ -73,7 +76,14 @@ def validate_visits(report):
     keys = {"schema", "generation", "target", "frames"}
     explained = report["schema"] in EXPLAINED_SCHEMAS
     calculations = report["schema"] in CALCULATED_SCHEMAS
-    completed = report["schema"] == RETURN_SCHEMA
+    completed = report["schema"] in RETURN_SCHEMAS
+    if report["schema"] == CHAIN_SCHEMA:
+        depth = report.get("return_depth")
+        if type(depth) is not int or not 2 <= depth <= MAX_RETURN_DEPTH:
+            raise ValueError("Invalid completed return depth")
+        keys.add("return_depth")
+    elif "return_depth" in report:
+        raise ValueError("Unexpected return depth")
     row_keys = {"probe_count", "columns", "state", "instructions", "exit_code", "stdout"}
     if explained:
         if probe is None or not _fingerprint(report.get("topology")):
@@ -213,6 +223,7 @@ def capture_visits(vm, checkpoint=None, *, source, line=None, probe=None, frames
     Add caller_depth=2..8 to follow unchanged forwarded parameters across calls.
     Add probe_arithmetic=True at depth 2..8 to compare observed calculation inputs.
     Include probe_returns=True to inspect completed numeric helper calls.
+    Set return_depth=2..8 to trace calls made by those helpers.
     A checkpoint applies once at the start. Later frames carry state forward.
     The reference contains names and deterministic fingerprints. Keep it private.
     """
@@ -251,8 +262,10 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             raise ValueError("Use the same caller_depth as the visit reference")
         if vm.probe_arithmetic != (reference["schema"] in CALCULATED_SCHEMAS):
             raise ValueError("Use the same probe_arithmetic setting as the visit reference")
-        if vm.probe_returns != (reference["schema"] == RETURN_SCHEMA):
+        if vm.probe_returns != (reference["schema"] in RETURN_SCHEMAS):
             raise ValueError("Use the same probe_returns setting as the visit reference")
+        if vm.return_depth != reference.get("return_depth", 1):
+            raise ValueError("Use the same return_depth as the visit reference")
     callers = (Callers(reference, vm.caller_depth, calculations=vm.probe_arithmetic, completed=vm.probe_returns)
                if vm.probe_caller else None)
     recording = callers.recording if callers else None
@@ -264,6 +277,8 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
     if vm.caller_depth > 1:
         schema = ARITHMETIC_SCHEMA if vm.probe_arithmetic else PATH_SCHEMA
         report.update(schema=RETURN_SCHEMA if vm.probe_returns else schema, caller_depth=vm.caller_depth)
+    if vm.return_depth > 1:
+        report.update(schema=CHAIN_SCHEMA, return_depth=vm.return_depth)
     remaining = MAX_REPORT_BYTES - len(_json(report)) - 1
     counts = []
     instructions = 0

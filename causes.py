@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from collections import deque
+from collections import deque, namedtuple
 import hashlib
 import re
 import struct
@@ -181,11 +181,15 @@ def _argument(old, inputs, slot):
     return argument
 
 
+_Completed = namedtuple("_Completed", "spec values children current")
+
+
 class Callers:
     """One dictionary of call sites per revision and optionally one of observed paths."""
 
     def __init__(self, reference, depth=1, *, calculations=False, completed=False):
         self.reference = reference
+        self.return_depth = reference.get("return_depth", 1) if reference else 1
         self.depth = depth
         groups = returns.Groups() if completed and reference is None else None
         self.recording = arithmetic.Recording(groups) if calculations and reference is None else None
@@ -267,63 +271,93 @@ class Callers:
     def encoded(self):
         return base64.b64encode(self.codes).decode("ascii")
 
-    def _returned(self, target, key, pair, event, path, level):
-        """Cross one observed return into a helper that has left the stack."""
-        old = self.completed[level].get(key)
-        current = self.outcomes[level].get(key)
-        if not old or not current:
-            target["stop"] = "return_unavailable"
-            self.partial = True
-            return
-        spec, values = old
-        if spec["site"] != current["site"] or spec["root"] != current["root"]:
-            target["stop"] = "return_changed"
-            self.partial = True
-            return
-        branches, stop = arithmetic.changes(spec["root"], values, current["nodes"], pair, returned=True)
-        if not branches:
-            target["stop"] = stop or "return_unavailable"
-            self.partial = True
-            return
-        result = target["returned"] = dict(site=spec["site"], root=spec["root"])
-        self._branches(result, branches, stop, event, path, level, binding=(spec, current))
+    def _stop(self, target, reason):
+        target["stop"] = reason
+        self.partial = True
 
-    def _branches(self, target, branches, stop, event, path, level, binding=None):
+    def _returned(self, target, key, pair, event, path, level, stack=()):
+        """Descend by actual CALL site, never by helper name or result alone."""
+        if len(stack) >= self.return_depth:
+            self._stop(target, "return_depth_limit")
+            return
+        if stack:
+            old = stack[-1].children.get(key)
+            current = next((r for r in stack[-1].current["children"] if r["call"] == key), None)
+        else:
+            old = self.completed[level].get(key)
+            current = self.outcomes[level].get(key)
+        if not old or not current:
+            self._stop(target, "return_unavailable")
+            return
+        frame = _Completed(*old, current)
+        if frame.spec["site"] != current["site"] or frame.spec["root"] != current["root"]:
+            self._stop(target, "return_changed")
+            return
+        branches, stop = arithmetic.changes(frame.spec["root"], frame.values, current["nodes"],
+                                            pair, returned=True)
+        if not branches:
+            self._stop(target, stop or "return_unavailable")
+            return
+        result = target["returned"] = dict(site=frame.spec["site"], root=frame.spec["root"])
+        self._branches(result, branches, stop, event, path, level, stack + (frame,))
+
+    def _branches(self, target, branches, stop, event, path, level, stack=()):
         if stop:
-            target["stop"] = stop
-            self.partial = True
+            self._stop(target, stop)
         for operand, values in branches:
-            # An operand shared by several expressions can reappear at each
-            # level. Bound the entire expanded explanation, including returns.
+            # Bound the entire expanded explanation, including shared inputs.
             if self.budget == 0:
-                target["stop"] = "trace_limit"
-                self.partial = True
+                self._stop(target, "trace_limit")
                 return
             self.budget -= 1
             target.setdefault("operands", []).append(operand)
             if operand["kind"] != "value_changed":
                 continue
             if operand["op"] == "call":
-                self._returned(operand, operand["id"], values, event, path, level)
+                self._returned(operand, operand["id"], values, event, path, level, stack)
             elif operand["op"] == "param":
-                # A returned parameter belongs to the completed helper. Map it
-                # through the matching call before continuing up the live stack.
-                if binding is not None:
-                    spec, current = binding
-                    argument = _argument(spec, current["inputs"], operand["id"] - 1)
-                    if argument is None:
-                        operand["stop"] = "argument_unavailable"
-                        self.partial = True
-                        continue
-                    operand["argument"] = argument
-                else:
-                    argument = dict(kind="same_source", op="param", after=operand["id"])
-                self._follow(operand, argument, event, path, level=level, pair=values,
-                             allow_return=binding is None)
+                self._parameter(operand, values, event, path, level, stack)
 
-    def _follow(self, origin, argument, event, path, *, level=0, pair=None, allow_return=True):
+    def _parameter(self, operand, pair, event, path, level, stack):
+        """Map positional arguments out of completed frames, then resume the live stack."""
+        target = operand
+        argument = dict(kind="same_source", op="param", after=operand["id"])
+        for index in reversed(range(len(stack))):
+            frame = stack[index]
+            if index + 1 < len(stack):
+                # The RET belongs to the child. Its CALL belongs to the
+                # enclosing graph, which can reuse the same numeric node ID.
+                if index:
+                    owner = stack[index - 1].spec["site"]
+                else:
+                    owner = event["ancestors"][level - 1] if level else event["caller"]
+                target = dict(caller=dict(owner, id=frame.spec["call"]))
+                operand.setdefault("upstream", []).append(target)
+            argument = _argument(frame.spec, frame.current["inputs"], argument["after"] - 1)
+            if argument is None:
+                self._stop(target, "argument_unavailable")
+                return
+            target["argument"] = argument
+            if argument["kind"] != "same_source":
+                return
+            if index and argument["op"] != "param":
+                # The parent calculated this input before entering the helper.
+                # Its other completed calls are siblings of this one.
+                parent = stack[index - 1]
+                if argument["op"] == "call":
+                    self._returned(target, argument["after"], pair, event, path, level, stack[:index])
+                else:
+                    branches, stop = arithmetic.changes(argument["after"], parent.values,
+                                                        parent.current["nodes"], pair)
+                    self._branches(target, branches, stop, event, path, level, stack[:index])
+                return
+        self._follow(operand, argument, event, path, level=level, pair=pair, target=target,
+                     allow_return=not stack or self.return_depth > 1)
+
+    def _follow(self, origin, argument, event, path, *, level=0, pair=None, target=None, allow_return=True):
         """Continue a common parameter, or branch at measured arithmetic operands."""
-        target = origin
+        if target is None:
+            target = origin
         for i in range(level, self.depth):
             if argument["kind"] != "same_source":
                 return

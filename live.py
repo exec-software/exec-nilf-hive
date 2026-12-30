@@ -28,7 +28,7 @@ from contextlib import ExitStack
 from . import _rerun
 from .profile import _Frame, _Sources, rank
 from .editor import Rejected, Source, _sdk_root
-from .session import MAX_CALLER_DEPTH, _confirmed_depth, _confirmed_option, _valid_chain
+from .session import MAX_CALLER_DEPTH, MAX_RETURN_DEPTH, _confirmed_depth, _confirmed_option, _valid_chain
 
 _LIMIT = 128 * 1024 * 1024
 _VM_EVENT_LIMIT = 512 * 1024
@@ -280,7 +280,7 @@ def _take_numbers(event, raw):
     return numbers
 
 
-def _resolve_callers(event, sources, depth, sent, plans=None):
+def _resolve_callers(event, sources, depth, sent, plans=None, *, return_depth=1):
     """Resolve a contiguous prefix and send each graph binding once per run."""
     raw = [event["caller"], *event.get("ancestors", ())]
     # Validate even the suffix that may be discarded at an unsupported frame.
@@ -328,11 +328,13 @@ def _resolve_callers(event, sources, depth, sent, plans=None):
                 continue
             key = (location["file"], location["line"])
             if key not in plans:
-                plans[key] = plan(sources.graphs[location["file"]], site, completed="caller_returns" in event)
+                plans[key] = plan(sources.graphs[location["file"]], site, completed="caller_returns" in event,
+                                  chains=return_depth > 1)
             rows.append(observe(plans[key], values))
         if "caller_returns" in event:
             from .returns import resolve
-            event["_returns"] = resolve(event.pop("caller_returns"), raw, sites, numbers, sources, plans)
+            event["_returns"] = resolve(event.pop("caller_returns"), raw, sites, numbers, sources, plans,
+                                        depth=return_depth)
 
 
 def _focused(event, focus):
@@ -616,6 +618,8 @@ def _watch(project, emit, argv, cancelled, requests):
                     mode.append("--live-probe-arithmetic")
                 if project.args.probe_returns:
                     mode.append("--live-probe-returns")
+                    if project.args.return_depth > 1:
+                        mode.extend(["--live-return-depth", str(project.args.return_depth)])
         elif project.args.probe_hits > 1:
             mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
@@ -673,8 +677,9 @@ def _watch(project, emit, argv, cancelled, requests):
                                 raise ValueError("interpreter did not confirm the requested probe_stream")
                             if event.get("probe_caller", False) is not project.args.probe_caller:
                                 raise ValueError("interpreter did not confirm the requested probe_caller")
-                            if not _confirmed_depth(event, project.args.caller_depth):
-                                raise ValueError("interpreter did not confirm the requested caller_depth")
+                            for name in ("caller_depth", "return_depth"):
+                                if not _confirmed_depth(event, getattr(project.args, name), name):
+                                    raise ValueError(f"interpreter did not confirm the requested {name}")
                             for name in ("probe_arithmetic", "probe_returns"):
                                 if not _confirmed_option(event, name, getattr(project.args, name)):
                                     raise ValueError(f"interpreter did not confirm the requested {name}")
@@ -736,7 +741,8 @@ def _watch(project, emit, argv, cancelled, requests):
                                     or "_caller_inputs" in event or "_ancestor_inputs" in event):
                                 raise ValueError("unexpected interpreter probe caller chain")
                             if project.args.probe_caller:
-                                _resolve_callers(event, sources, project.args.caller_depth, sent_callers, plans)
+                                _resolve_callers(event, sources, project.args.caller_depth, sent_callers, plans,
+                                                 return_depth=project.args.return_depth)
                             _focused(event, bound[2])
                         emit(event)
                 if writes:
@@ -865,6 +871,9 @@ def main(argv=None):
     args.probe_returns = args.events_fd is not None and returns is not None
     if args.probe_returns and (returns != "1" or not args.probe_arithmetic):
         parser.error("probe_returns requires probe_arithmetic")
+    args.return_depth = _session_limit(parser, args, "return_depth", MAX_RETURN_DEPTH, 1)
+    if args.return_depth > 1 and not args.probe_returns:
+        parser.error("return_depth above one requires probe_returns")
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:

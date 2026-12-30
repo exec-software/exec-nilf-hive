@@ -86,3 +86,9 @@ wrapper. The first result supplies the accumulator and the second
 supplies its increment. Check call 4 in `step`, then return 4 in
 `combine`. The path `[2, 3]` follows the changed bias through the
 addition. See [completed calls](../../README.md#trace-a-completed-call).
+
+Run `python3 forward.py --chain` to pass the bias from slot 1 of
+`combine` to slot 0 of `sum_pair`. Follow the two nested `returned`
+records to the path `[1, 3]`. Then follow `upstream` back through
+call 4 in `step` to line 9 in the Ny loop. The example restores all
+15 visits in the same VM. See [completed call chains](../../README.md#trace-completed-call-chains).

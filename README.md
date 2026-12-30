@@ -1605,6 +1605,27 @@ can leave a partial trace with `return_unavailable`, `return_changed`
 or `value_mismatch`. See [the decision](docs/adr/0032-completed-calls.md)
 for limits and storage.
 
+### Trace completed call chains
+
+Run `python3 forward.py --chain` in [samples/host](samples/host).
+Now `combine` calls `sum_pair` with its arguments reversed. The
+changed bias enters `combine` in slot 1 and `sum_pair` in slot 0.
+Follow the nested `returned` records to path `[1, 3]`, then read
+`upstream` back to the earlier call in `step` and line 9 in Ny.
+
+Use `--returns --return-depth 2` on **both** the save and comparison
+commands above. In Python add `return_depth=2` to the same live
+session options. The default of one keeps v5. Depths 2 through 8
+use a private `nil.visits.v6` reference. Capture it again when you
+change the depth. Caller depth counts suspended callers independently.
+
+The VM keeps up to 32 completed calls per suspended activation,
+favoring shallow, recent observations. A partial explanation retains
+the verified prefix. Look for `return_depth_limit` before increasing
+the depth. A missing observation can instead yield
+`return_unavailable`. See [the decision](docs/adr/0033-completed-call-chains.md)
+for the limits and reference layout.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including

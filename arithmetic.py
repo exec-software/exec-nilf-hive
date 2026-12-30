@@ -22,7 +22,7 @@ def supported(kind, operator):
     return operator in _OPERATORS.get(kind, ())
 
 
-def plan(graph, site, *, roots=None, completed=False):
+def plan(graph, site, *, roots=None, completed=False, chains=False):
     """Index arithmetic call arguments once per executed site, breadth first."""
     name = site["function"]
     nodes = graph._graph(name)
@@ -37,12 +37,13 @@ def plan(graph, site, *, roots=None, completed=False):
         return None
 
     def calculated(inputs):
-        return [key for key in inputs if operator(nodes.get(key)) is not None]
+        return [key for key in inputs if operator(nodes.get(key)) is not None
+                or (chains and key in nodes and nodes[key]["name"] == "g_call")]
 
     if roots is None:
         inputs = nodes[site["id"]]["inputs"]
         roots = calculated(inputs)
-        if completed:
+        if completed and not chains:
             # An argument to a completed call can itself be calculated by
             # the suspended frame. Capture it only when it has arithmetic.
             roots.extend(key for key in inputs if key in nodes and nodes[key]["name"] == "g_call"
@@ -69,9 +70,10 @@ def plan(graph, site, *, roots=None, completed=False):
         elif kind not in ("int", "real"):
             # Only a verified return can connect these argument expressions
             # to the call result. Do not create static edges through the call.
-            if completed and kind == "call":
+            if (completed or chains) and kind == "call":
                 queue.extend(calculated(node["inputs"]))
-            kind = "opaque"
+            if not chains or kind != "call":
+                kind = "opaque"
         digest = hashlib.sha256(data[node["offset"]:node["end"]]).hexdigest()
         result.append((f"__hvb_{key}", [key, kind, op, children, digest]))
     return result
@@ -91,7 +93,7 @@ def _digest(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
 
 
-def valid_observation(records):
+def valid_observation(records, *, chains=False):
     if not isinstance(records, list) or len(records) > _MAX_NODES:
         return False
     seen = set()
@@ -108,7 +110,9 @@ def valid_observation(records):
             if (not isinstance(op, str) or not supported(kind, op)
                     or len(children) != (2 if kind == "binary" else 1)):
                 return False
-        elif kind not in ("param", "int", "real", "opaque") or op is not None or children:
+        elif op is not None or children:
+            return False
+        elif kind not in ("param", "int", "real", "opaque") and not (chains and kind == "call"):
             return False
         seen.add(key)
     return True
@@ -176,6 +180,16 @@ def validate_frame(widths, row, codes, extra=0):
     return raw
 
 
+def payload(group):
+    """V6 shares each completed root with its observed call in the parent."""
+    for item in group:
+        if "children" in item:
+            yield item["nodes"][1:]
+            yield from payload(item["children"])
+        else:
+            yield item["nodes"]
+
+
 class Recording:
     """Pool numeric fingerprints per frame. Code zero means no scalar was visible."""
 
@@ -215,8 +229,8 @@ class Recording:
             self._numbers(records)
             if self.groups:
                 self.groups.append(self.returns, code, returned[i])
-                for item in returned[i]:
-                    self._numbers(item["nodes"])
+                for nodes in payload(returned[i]):
+                    self._numbers(nodes)
         if self.pending() > remaining:
             raise ValueError("Arithmetic reference exceeds 64 MiB")
 
@@ -241,7 +255,7 @@ class Replay:
         self.groups = report.get("return_table")
         if self.groups is not None:
             self.slots = [0] + [len(path) - 1 for path in report["caller_paths"]]
-            self.extra = [0] + [sum(len(r["nodes"]) for r in group) for _, group in self.groups]
+            self.extra = [0] + [sum(map(len, payload(group))) for _, group in self.groups]
 
     def start(self, row, codes):
         self.word = _word(row)
@@ -278,6 +292,20 @@ class Replay:
                 old[key] = (digest, self.pool[end - _WIDTH:end].hex() if index else None)
             return old
 
+        def completions(group, parent):
+            results = {}
+            for item in group:
+                nodes = item["nodes"]
+                if "children" in item:
+                    root, definition = nodes[0]
+                    old = numbers(nodes[1:])
+                    old[root] = (definition, parent[item["call"]][1])
+                    children = completions(item["children"], old)
+                else:
+                    old, children = numbers(nodes), {}
+                results[item["call"]] = (item, old, children)
+            return results
+
         frames, returned = [], []
         for code in path[:-1]:
             frames.append(numbers(self.table[code - 1]))
@@ -285,7 +313,7 @@ class Replay:
                 index, = struct.unpack_from("!H", self.returns, pos)
                 pos += 2
                 group = self.groups[index - 1][1] if index else ()
-                returned.append({r["call"]: (r, numbers(r["nodes"])) for r in group})
+                returned.append(completions(group, frames[-1]))
         return frames, returned
 
 
@@ -297,7 +325,7 @@ def changes(root, old, records, expected, *, calls=(), returned=False):
         return [], "operand_unavailable"
     if (old[root][1], current[root][5]) != expected:
         return [], "value_mismatch"
-    if returned and (old[root][0] != current[root][4] or current[root][1] == "param"):
+    if returned and (old[root][0] != current[root][4] or current[root][1] in ("param", "call")):
         _, op, operator, _, definition, _ = current[root]
         item = dict(id=root, op=op, path=[root],
                     kind="definition_changed" if old[root][0] != definition else "value_changed")

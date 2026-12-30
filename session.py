@@ -34,6 +34,7 @@ runpy.run_module('hive.live',run_name='__main__',alter_sys=True)
 """
 _MAX_EVENT = 1024 * 1024
 MAX_CALLER_DEPTH = 8
+MAX_RETURN_DEPTH = 8
 
 
 @dataclass(frozen=True, eq=False)
@@ -87,10 +88,10 @@ def _valid_caller(value):
         return False
 
 
-def _confirmed_depth(event, depth):
+def _confirmed_depth(event, depth, name="caller_depth"):
     if depth == 1:
-        return "caller_depth" not in event
-    return type(event.get("caller_depth")) is int and event["caller_depth"] == depth
+        return name not in event
+    return type(event.get(name)) is int and event[name] == depth
 
 
 def _confirmed_option(event, name, enabled):
@@ -98,14 +99,14 @@ def _confirmed_option(event, name, enabled):
     return event.get(name) is True if enabled else name not in event
 
 
-def _valid_arithmetic(event):
+def _valid_arithmetic(event, *, chains=False):
     from .arithmetic import valid_observation
     rows = event.get("_arithmetic")
     if not isinstance(rows, list) or len(rows) != len(event["ancestors"]):
         return False
     # Each row belongs to the site immediately inside the next verified call.
     sites = [event["caller"], *event["ancestors"]]
-    return all(valid_observation(row) and (not row or "id" in site)
+    return all(valid_observation(row, chains=chains) and (not row or "id" in site)
                for site, row in zip(sites, rows))
 
 
@@ -151,8 +152,10 @@ class LiveSession:
     A chain ends at the first unverified location. Set probe_arithmetic=True
     at depth 2 or greater for fingerprinted intermediate graph operands.
     With arithmetic enabled, set probe_returns=True to include evidence
-    from completed graph calls in those same callers. state holds the
-    migration receipt from the last accepted code revision, when present.
+    from completed graph calls in those same callers. return_depth=1
+    observes each direct result. Set it to 2..8 to inspect calls that
+    contributed to those results. This bound is independent of caller_depth.
+    state holds the migration receipt from the last accepted code revision.
     probe_limit bounds upstream nodes and edges separately (1..128, default 8)
     for every graph probe, including probes selected on later runs.
     With profile=True, profile holds the last completed VM frame. Choose
@@ -168,7 +171,7 @@ class LiveSession:
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
                  probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False,
                  probe_caller=False, caller_depth=1, probe_arithmetic=False, probe_returns=False,
-                 _buffered=False):
+                 return_depth=1, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -225,6 +228,11 @@ class LiveSession:
         if type(probe_returns) is not bool or (probe_returns and not probe_arithmetic):
             raise ValueError("probe_returns must be a boolean and requires probe_arithmetic=True")
         self._probe_returns = probe_returns
+        if type(return_depth) is not int or not 1 <= return_depth <= MAX_RETURN_DEPTH:
+            raise ValueError(f"return_depth must be an integer from 1 to {MAX_RETURN_DEPTH}")
+        if return_depth > 1 and not probe_returns:
+            raise ValueError("return_depth above one requires probe_returns=True")
+        self._return_depth = return_depth
         if origins is not None and not profile:
             raise ValueError("origins require profile=True or 'counts'")
         self._profiling = profile
@@ -260,8 +268,11 @@ class LiveSession:
         env.pop("NIL_HIVE_CALLER_DEPTH_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_ARITHMETIC", None)
         env.pop("NIL_HIVE_PROBE_RETURNS", None)
+        env.pop("NIL_HIVE_RETURN_DEPTH_LIMIT", None)
         if probe_returns:
             env["NIL_HIVE_PROBE_RETURNS"] = "1"
+            if return_depth > 1:
+                env["NIL_HIVE_RETURN_DEPTH_LIMIT"] = str(return_depth)
         if probe_arithmetic:
             env["NIL_HIVE_PROBE_ARITHMETIC"] = "1"
         if probe_caller:
@@ -364,6 +375,11 @@ class LiveSession:
         return self._probe_returns
 
     @property
+    def return_depth(self):
+        """Maximum completed call levels, counting the directly consumed result."""
+        return self._return_depth
+
+    @property
     def probes(self):
         """The current run's retained hits in execution order."""
         return tuple(self._probes)
@@ -439,8 +455,9 @@ class LiveSession:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_stream"})
                 if event.get("probe_caller", False) is not self._probe_caller:
                     raise LiveError({"message": "live SDK host did not confirm the requested probe_caller"})
-                if not _confirmed_depth(event, self._caller_depth):
-                    raise LiveError({"message": "live SDK host did not confirm the requested caller_depth"})
+                for name, depth in (("caller_depth", self._caller_depth), ("return_depth", self._return_depth)):
+                    if not _confirmed_depth(event, depth, name):
+                        raise LiveError({"message": f"live SDK host did not confirm the requested {name}"})
                 for name, enabled in (("probe_arithmetic", self._probe_arithmetic),
                                       ("probe_returns", self._probe_returns)):
                     if not _confirmed_option(event, name, enabled):
@@ -520,11 +537,11 @@ class LiveSession:
                     or (self._caller_depth > 1 and not all(map(_valid_caller, event["ancestors"])))
                     or not _valid_bindings(event)):
                 raise LiveError({"message": "invalid live probe caller chain or bindings"})
-            if self._probe_arithmetic and not _valid_arithmetic(event):
+            if self._probe_arithmetic and not _valid_arithmetic(event, chains=self._return_depth > 1):
                 raise LiveError({"message": "invalid live arithmetic evidence"})
             if self._probe_returns:
                 from .returns import valid_event
-                if not valid_event(event):
+                if not valid_event(event, depth=self._return_depth):
                     raise LiveError({"message": "invalid live return evidence"})
             limit = _rerun.MAX_PROBE_STREAM if self._probe_stream else self._probe_hits
             hit = event.get("hit", 1 if limit == 1 else None)
