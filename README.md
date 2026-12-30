@@ -16,6 +16,85 @@ as JSON. In Python use `hive.REVISION` and `hive.GRAPH_VERSION`. Revision 1
 keeps the existing graph v1 format. The framework and the SDK build have
 their own version identifiers.
 
+## Author a graph from NIL
+
+The [three authors](samples/authoring/README.md) produce identical binary
+source on the VM and LLVM native. In Ny, the computation looks like this.
+
+```ny
+import nil.std.hive
+
+@signature(layout)
+fn cost(x: i32) -> i32
+    return x * 2 + 2
+end fn
+
+fn build() -> array<u8>
+    let graph = hive_graph("relay", "cost", layout_names())
+    let x = hive_param(graph, 0)
+    let k = hive_int(graph, 2)
+    let result = x * k + k
+    hive_edit(k, 7)
+    return hive_bytes(result)
+end fn
+```
+
+The NIL writer targets single-width i32 or i64 arithmetic, with stable
+node IDs, multiple exports and private inline declarations. The Python
+builder continues to cover the full graph vocabulary.
+
+### Author hooks and cleanup
+
+These hooks run in the generated NIL program. The compiler calls
+`observe(x)`, enters `cost`, calls `release` on exit, then applies
+`adjust` to the successful result. All three hooks are ordinary NIL functions.
+
+```python
+from hive import annotation, fn, managed, ret, show, unit
+
+@fn
+def observe(x):
+    show(x)
+
+@fn
+def release(item):
+    show(item)
+
+@fn
+def adjust(result):
+    return result + 1
+
+@fn(annotations=[annotation("signature", "info"),
+                 annotation("decorate", "adjust", "observe")])
+def cost(x):
+    with managed(x + 2, release) as item:
+        ret(item * 3)
+
+source = unit(observe, release, adjust, cost)
+```
+
+Use `ret` inside the protected region to return a computed guest value.
+Nested blocks clean up in reverse order. The signature accessors are
+`info()`, `info_names()`, `info_types()`, `info_arity()` and `info_result()`.
+For record arithmetic attach `annotation("operator", "+")` to the typed
+two-argument function in the left record's module.
+
+In the tree builder, capture scalar or text locals explicitly. The local
+callable can be called directly while its binding is in scope.
+
+```python
+from hive import hvb
+
+x, bias = hvb.refs("x", "bias")
+source = hvb.fn("main", [], "i32",
+    hvb.let("bias", 40, "i32"),
+    hvb.let("add", hvb.close_over(["bias"], [("x", "i32")], "i32", hvb.ret(x + bias))),
+    hvb.log(hvb.call("add", 2)), hvb.ret(0))
+```
+
+Use `hvb.let("item", hvb.managed(value, "release"))` for tree cleanup.
+See the [authoring decision](docs/adr/0035-nil-authoring.md) for trace rollback and compatibility.
+
 ## Author a function
 
 In a checkout, run Python from the repository root. With an installed SDK,

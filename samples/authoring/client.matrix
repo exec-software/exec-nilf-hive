@@ -1,0 +1,5 @@
+book client
+read relay
+public price returns override integer begin paragraph
+    give relay::cost with x being 5
+end paragraph
