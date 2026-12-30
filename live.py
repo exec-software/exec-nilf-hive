@@ -82,6 +82,7 @@ class _Project:
         self.location = ((args.source or self.entry).resolve(),
                          tuple(args.probe) if args.probe else None, args.line)
         self.args = args
+        self.production = getattr(args, "production", False)
         self.target = folder / "program.nil"
         self.watched = {self.entry}
         self.states = {}
@@ -169,11 +170,7 @@ class _Project:
         packet = struct.pack("!III", opcode, len(path), line) + path + request.arguments + request.state
         return packet, location, (path, line, focus)
 
-    def packet(self, first=False):
-        # Ask the frontends themselves for imports (including binary inline
-        # dependencies). Require a matching checked source revision after build.
-        self.incomplete = False
-        self.analyzed = {}
+    def _analyze(self):
         report = subprocess.run([self.compiler, "--analyze", *self.options, self.entry],
                                 capture_output=True, timeout=90)
         if not report.stdout:
@@ -190,12 +187,58 @@ class _Project:
             raise ValueError("incomplete source dependency information")
         if self.entry not in deps:
             raise ValueError("analysis omitted the entry source")
-        path, line, focus = self.bind(self.location, deps)
+        return deps
+
+    def _production_dependencies(self, raw):
+        # A compiler that did not supply a complete receipt cannot authorize
+        # publication, even if it left an image in the staging directory.
+        if not raw or len(raw) > 8 * 1024 * 1024 + 2:
+            raise ValueError("missing or oversized compiler dependency report")
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or data.get("schema") != "nil.dependencies.v1"
+                or data.get("dependenciesComplete") is not True
+                or not isinstance(data.get("dependencies"), list)
+                or not 1 <= len(data["dependencies"]) <= 4096):
+            raise ValueError("incomplete compiler dependency report")
+        deps = {}
+        for item in data["dependencies"]:
+            if not isinstance(item, dict):
+                raise ValueError("invalid compiler dependency")
+            name, digest = item.get("path"), item.get("digest")
+            if (not isinstance(name, str) or not os.path.isabs(name) or "\0" in name
+                    or not isinstance(digest, str) or len(digest) != 64
+                    or any(c not in "0123456789abcdef" for c in digest)):
+                raise ValueError("invalid compiler dependency")
+            path = Path(name)
+            if path in deps:
+                raise ValueError("duplicate compiler dependency")
+            deps[path] = digest
+        if self.entry not in deps:
+            raise ValueError("compiler omitted the entry source")
+        return deps
+
+    def packet(self, first=False):
+        self.incomplete = False
+        self.analyzed = {}
+        options = self.options
+        if self.production:
+            options = ["--dependency-report", *options]
+        else:
+            deps = self._analyze()
+            path, line, focus = self.bind(self.location, deps)
         result = subprocess.run([self.compiler, "--quiet", "--no-bundle", "--debug-info",
-                                 "--emit-binary-nil", *self.options, self.entry, "-o", self.target],
+                                 "--emit-binary-nil", *options, self.entry, "-o", self.target],
                                 capture_output=True, timeout=120)
         if result.returncode:
+            if self.production:
+                # Recover structured diagnostics and watches for broken imports.
+                # A successful analysis still cannot substitute for a failed build.
+                self._analyze()
             raise ValueError((result.stderr or result.stdout).decode("utf-8", "replace")[:4096])
+        if self.production:
+            deps = self._production_dependencies(result.stdout)
+            self.analyzed = deps
+            self.watched.update(deps)
         if self.target.stat().st_size > _LIMIT:
             raise ValueError("live image exceeds 128 MiB")
         payload = b"" if first else self.target.read_bytes()
@@ -204,6 +247,10 @@ class _Project:
         before = self.snapshot()
         if any(_digest(p) != digest for p, digest in deps.items()) or before != self.snapshot():
             raise Changed
+        if self.production:
+            path, line, focus = self.bind(self.location, deps)
+            if before != self.snapshot():
+                raise Changed
         if self.args.profile:
             # Resolve graph bytes while we hold the checked revision. A user
             # can start editing the next version before this one finishes.
@@ -453,6 +500,8 @@ class _Builds:
                 "digests": {name: p.digests.get(Path(name))
                             for name in sorted(touched.union(changed))[:64]},
             }
+            if p.production:
+                self.meta["production"] = True
             if len(changed) > 64:
                 self.meta["changes_truncated"] = True
             if p.buffer_fd is not None:
@@ -830,6 +879,8 @@ def main(argv=None):
     parser.add_argument("--_buffered", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--wait-for-fix", action="store_true",
                         help="keep watching on initial analysis errors")
+    parser.add_argument("--production", action="store_true",
+                        help="compile once per successful edit using production test pruning")
     parser.add_argument("--events", type=Path, help="create a new private JSON-lines event log")
     parser.add_argument("--source", type=Path, help="source containing the probe")
     loc = parser.add_mutually_exclusive_group()
@@ -849,6 +900,11 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     split = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:split])
+    production = os.environ.pop("NIL_HIVE_PRODUCTION", None)
+    if args.events_fd is not None and production is not None:
+        if production != "1":
+            parser.error("invalid live production option")
+        args.production = True
     args.stdout_limit = _session_limit(parser, args, "stdout", _rerun.MAX_STDOUT)
     args.probe_limit = _session_limit(parser, args, "probe", _rerun.MAX_PROBE_LIMIT, args.limit)
     args.probe_hits = _session_limit(parser, args, "probe_hits", _rerun.MAX_PROBE_HITS, 1)

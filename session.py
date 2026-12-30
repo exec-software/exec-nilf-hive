@@ -95,7 +95,7 @@ def _confirmed_depth(event, depth, name="caller_depth"):
 
 
 def _confirmed_option(event, name, enabled):
-    """Optional probe modes are absent unless both peers opt in."""
+    """Optional modes are absent unless both peers opt in."""
     return event.get(name) is True if enabled else name not in event
 
 
@@ -139,6 +139,9 @@ def _valid_bindings(event):
 class LiveSession:
     """Launch directly with entry=... or through Djinn with project=....
 
+    production=True uses the checked binary build's dependency report.
+    The default also analyzes test bodies before building each edit.
+
     read(0) is nonblocking. wait() consumes events through the next completed
     frame. probe holds the first hit and probes holds the ordered hits
     retained for this run. Set probe_hits (1..128, default 1) to collect
@@ -171,7 +174,7 @@ class LiveSession:
                  origins=None, cwd=None, stdin=None, stdout=None, stderr=None, stdout_limit=None,
                  probe_limit=_rerun.DEFAULT_PROBE_LIMIT, probe_hits=1, probe_stream=False,
                  probe_caller=False, caller_depth=1, probe_arithmetic=False, probe_returns=False,
-                 return_depth=1, _buffered=False):
+                 return_depth=1, production=False, _buffered=False):
         if os.name != "posix":
             raise OSError("live sessions require POSIX")
         if (entry is None) == (project is None):
@@ -212,6 +215,9 @@ class LiveSession:
             stdout = subprocess.DEVNULL
         self._stdout_limit = stdout_limit
 
+        if type(production) is not bool:
+            raise TypeError("production must be a boolean")
+        self._production = production
         if type(profile) is not bool and not (type(profile) is str and profile == "counts"):
             raise TypeError("profile must be a boolean or 'counts'")
         if type(probe_caller) is not bool or (probe_caller and not (probe_stream and profile)):
@@ -259,6 +265,9 @@ class LiveSession:
         env = dict(os.environ, NIL_SDK=str(root))
         # Djinn already transports the environment to its isolated SDK host.
         # The host consumes these settings before launching the guest.
+        env.pop("NIL_HIVE_PRODUCTION", None)
+        if production:
+            env["NIL_HIVE_PRODUCTION"] = "1"
         env.pop("NIL_HIVE_PROFILE", None)
         env.pop("NIL_HIVE_STDOUT_LIMIT", None)
         env.pop("NIL_HIVE_PROBE_LIMIT", None)
@@ -458,7 +467,8 @@ class LiveSession:
                 for name, depth in (("caller_depth", self._caller_depth), ("return_depth", self._return_depth)):
                     if not _confirmed_depth(event, depth, name):
                         raise LiveError({"message": f"live SDK host did not confirm the requested {name}"})
-                for name, enabled in (("probe_arithmetic", self._probe_arithmetic),
+                for name, enabled in (("production", self._production),
+                                      ("probe_arithmetic", self._probe_arithmetic),
                                       ("probe_returns", self._probe_returns)):
                     if not _confirmed_option(event, name, enabled):
                         raise LiveError({"message": f"live SDK host did not confirm the requested {name}"})
