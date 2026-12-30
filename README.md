@@ -24,24 +24,30 @@ source on the VM and LLVM native. In Ny, the computation looks like this.
 ```ny
 import nil.std.hive
 
-@signature(layout)
+@kernel(build_cost)
 fn cost(x: i32) -> i32
-    return x * 2 + 2
+    let k = 2
+    return x * k + k
 end fn
 
 fn build() -> array<u8>
-    let graph = hive_graph("relay", "cost", layout_names())
-    let x = hive_param(graph, 0)
-    let k = hive_int(graph, 2)
-    let result = x * k + k
+    let result = build_cost("relay")
+    let k = hive_find_literal(result, 2)
     hive_edit(k, 7)
     return hive_bytes(result)
 end fn
 ```
 
-The NIL writer targets single-width i32 or i64 arithmetic, with stable
-node IDs, multiple exports and private inline declarations. The Python
-builder continues to cover the full graph vocabulary.
+Calling `cost(5)` still gives 12. The exported graph returns 42 for the
+same input. Reusing `k` makes one edit affect both operands. Two separate
+literal nodes with the same number would make the lookup ambiguous.
+
+In Matrix write `note kernel with build-cost`. A Hivemind graph author
+uses `@fn(annotations=[annotation("kernel", "build_cost")])`, and a tree
+author can attach the same annotation with `hvb.decorate`. Import
+`nil.std.hive` in the generated module. The [kernel decision](docs/adr/0036-kernel-authors.md)
+explains the restrictions on arithmetic, predicates and strict selection.
+The Python builder continues to cover the full graph vocabulary.
 
 ### Author hooks and cleanup
 
