@@ -30,6 +30,7 @@ object
       item is "session.py"
       item is "stream.py"
       item is "ui.py"
+      item is "visits.py"
       item is "writer.py"
     end array
   end object

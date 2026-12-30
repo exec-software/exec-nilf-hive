@@ -316,6 +316,20 @@ def _trace_shape(hit, target, key):
     return {k: hit[k] for k in ("nodes", "edges", "line", "root", "direction", "function", "truncated")}
 
 
+def _trace_setup(vm, target, frames, timeout):
+    if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
+        raise ValueError(f"frames must be an integer from 1 to {MAX_FRAMES}")
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
+    vm._require_boundary()
+    if not vm._profiling or vm._stdout_limit is None or not vm._profile_root:
+        raise ValueError("Enable profile and stdout_limit for a trace")
+    path = Path(os.path.abspath(Path(vm._profile_root) / target["file"]))
+    if "line" in target:
+        return dict(source=path, line=target["line"])
+    return dict(source=path, probe=(target["function"], target["id"]))
+
+
 def capture_trace(vm, checkpoint=None, *, source, line=None, probe=None, frames=1, timeout=30):
     """Advance a parked session by exactly frames runs, retaining one site's ordered hits.
 
@@ -325,16 +339,11 @@ def capture_trace(vm, checkpoint=None, *, source, line=None, probe=None, frames=
     from the previous frame's state. External effects repeat.
     """
     target = _trace_target(source, line, probe)
-    if type(frames) is not int or not 1 <= frames <= MAX_FRAMES:
-        raise ValueError(f"frames must be an integer from 1 to {MAX_FRAMES}")
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be positive and finite")
-    vm._require_boundary()
-    if not vm._profiling or vm._stdout_limit is None or not vm._profile_root or vm.probe_hits < 2:
-        raise ValueError("Enable profile, stdout_limit and probe_hits of at least two for a trace")
-    path = Path(os.path.abspath(Path(vm._profile_root) / target["file"]))
+    location = _trace_setup(vm, target, frames, timeout)
+    if vm.probe_hits < 2:
+        raise ValueError("Enable probe_hits of at least two for a trace")
+    path = location["source"]
     key = _trace_key(target)
-    location = dict(source=path, line=line) if line is not None else dict(source=path, probe=probe)
     rows = []
     start = vm.run
     report = dict(schema=TRACE_SCHEMA, generation=vm.generation, target=target,

@@ -488,7 +488,9 @@ def _watch(project, emit, argv, cancelled, requests):
         mode = []
         if project.args.profile:
             mode = ["--live-profile-counts" if project.args.profile == "counts" else "--live-profile"]
-        if project.args.probe_hits > 1:
+        if project.args.probe_stream:
+            mode.append("--live-probe-stream")
+        elif project.args.probe_hits > 1:
             mode.extend(["--live-probe-hits", str(project.args.probe_hits)])
         limit = project.args.stdout_limit
         vm = subprocess.Popen([project.interpreter, "--no-ai", *mode, "--live-fd",
@@ -539,6 +541,8 @@ def _watch(project, emit, argv, cancelled, requests):
                             frame.consume(event)
                             continue
                         if kind == "ready":
+                            if event.get("probe_stream", False) is not project.args.probe_stream:
+                                raise ValueError("interpreter did not confirm the requested probe_stream")
                             hits = event.get("probe_hits", 1)
                             if type(hits) is not int or hits != project.args.probe_hits:
                                 raise ValueError("interpreter did not confirm the requested probe_hits")
@@ -587,6 +591,8 @@ def _watch(project, emit, argv, cancelled, requests):
                                 _deliver_profile(frame, event, emit, project.args)
                                 frame = None
                         if kind == "probe":
+                            if project.args.probe_stream and (not bound[1] or event.get("line") != bound[1]):
+                                raise ValueError("unexpected live probe position")
                             _focused(event, bound[2])
                         emit(event)
                 if writes:
@@ -696,6 +702,10 @@ def main(argv=None):
     args.stdout_limit = _session_limit(parser, args, "stdout", _rerun.MAX_STDOUT)
     args.probe_limit = _session_limit(parser, args, "probe", _rerun.MAX_PROBE_LIMIT, args.limit)
     args.probe_hits = _session_limit(parser, args, "probe_hits", _rerun.MAX_PROBE_HITS, 1)
+    stream = os.environ.pop("NIL_HIVE_PROBE_STREAM", None)
+    args.probe_stream = args.events_fd is not None and stream is not None
+    if args.probe_stream and (stream != "1" or args.probe_hits != 1 or args.events is not None):
+        parser.error("probe_stream requires a private SDK session without --events or repeated sampling")
     if os.name != "posix":
         parser.error("this live host requires POSIX descriptor inheritance")
     if args.events_fd is not None and args.events_fd < 3:
@@ -735,6 +745,8 @@ def main(argv=None):
                 peer.settimeout(5)
 
             def emit(event):
+                if peer is not None and peer.fileno() < 0:
+                    return
                 line = json.dumps(event, ensure_ascii=True, separators=(",", ":"))
                 if output and event["event"] not in ("state_snapshot", "ui_result", "ui_rejected", "profile_rows"):
                     # Internal fields belong only to the private SDK peer.
@@ -746,7 +758,13 @@ def main(argv=None):
                 if peer is None:
                     print(line, file=sys.stderr, flush=True)
                 else:
-                    peer.sendall(line.encode("ascii") + b"\n")
+                    try:
+                        peer.sendall(line.encode("ascii") + b"\n")
+                    except OSError:
+                        # sendall may have written only a prefix. Never append
+                        # a shutdown or error event to that unfinished record.
+                        peer.close()
+                        raise
 
             requests = _rerun.Reader(peer)
             buffer_fd = None

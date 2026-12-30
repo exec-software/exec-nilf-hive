@@ -1421,6 +1421,59 @@ omitted values can go unseen. Detailed trace files include guest data.
 Use `ProbeMismatch.frame`, `.hit` and `.local` for the first differing
 observation. A graph input uses its node ID as the local name.
 
+### Compare every visit
+
+Use `--all-visits` for an edit that might land anywhere in a long loop.
+It works with `--probe` or a single `--line`, including in a Djinn project.
+In [samples/host](samples/host), try the same five-call loop.
+
+```sh
+work="$(mktemp -d)"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --all-visits \
+  --line loop.ny:9 --save "$work/visits.json"
+"$NIL_SDK/nilprofile" --regress loop.ny --state total --frames 3 --all-visits \
+  --line loop.ny:9 --against "$work/visits.json" --max-differences 1
+```
+
+All 15 visits should match. Change `then 7` to `then 9` in a disposable
+copy and repeat the second command. A mismatch exits 1 and writes JSON
+to stderr. Look for `frame` 2, `hit` 3 and `locals` containing `bias`.
+Add `--details` to see the new value 9. A match exits 0 and writes JSON
+to stdout. A launch or coverage failure has an `error` and no match verdict.
+
+```python
+from hive import LiveSession, capture_visits, compare_visits
+
+with LiveSession("loop.ny", profile="counts", stdout_limit=256, probe_stream=True) as vm:
+    vm.wait()
+    mark = vm.checkpoint("total")
+    before = capture_visits(vm, mark, source="accumulator.hvb", probe=("advance", 6), frames=3)
+    result = compare_visits(vm, before, mark, max_differences=1)
+    assert result["matched"] and result["visits"] == 15
+    assert vm.probe is None and vm.probes == ()
+```
+
+The reference stores names, counters, exit codes and SHA-256 fingerprints
+of visible fields, graph structure, selected state and stdout. It cannot
+recover the old value. Keep references private because small values are
+guessable. Each comparison checks one candidate in flight, with the same
+checkpoint and frame rules as a sampled trace. `difference_count` counts
+changed visits, added or removed visits, and separate changes to graph,
+output, exit status or checkpoint state. `differences` retains the first
+eight by default. Set `--max-differences` to 0–128 to change this limit.
+`omitted_differences` counts everything beyond it. Only `--details` on a
+comparison includes changed current inputs. With no reference, `--details`
+prints the fingerprint record.
+
+Visits align by frame and position. An insertion can shift later inputs.
+Only debugger-visible previews are compared. The VM must confirm streaming
+and report every visit in order, up to 65,536 per frame. Exceeding that
+limit, truncating a slice, local list or stdout, or exceeding the 64 MiB
+reference budget fails the check. For a custom inspector use
+`with vm.consume_probes(callback):` around a rerun. Process each event
+synchronously and wait for the completed boundary before accepting results.
+Streaming costs extra debugger traffic. Use sampled probes for quick checks.
+
 ### Read output at a live boundary
 
 Pass `stdout_limit=N` to `LiveSession` or `LiveBuffer` on POSIX, including
