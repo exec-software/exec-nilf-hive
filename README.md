@@ -158,7 +158,7 @@ Regenerate the graph to change the step or its direction.
 
 Run [counted.py](samples/host/counted.py) with the SDK to call a
 Hivemind loop from Ny, compute each term in Matrix, edit the bound
-and restore it in one VM. See [ADR 0034](docs/adr/0034-counted-loops.md).
+and restore it in one VM. See [the decision for NIL-0264](docs/adr/0034-counted-loops.md).
 
 ### Graph operations and control flow
 
