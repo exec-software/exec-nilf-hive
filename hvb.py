@@ -317,6 +317,10 @@ def asm(target, template, *inputs, output=None):
                 field(output) if output is not None else b"", *map(emit, inputs))
 
 
+def _annotation(name, args):
+    return node(0x97, field(name), bytes([bool(args)]), *args)
+
+
 def annotation(name, *values, **named_values):
     """Typed metadata. Text is raw, including quotes, line feeds and slashes."""
     def argument(key, value):
@@ -325,7 +329,14 @@ def annotation(name, *values, **named_values):
         return field(key) + field(kind) + field(raw)
     args = [argument("", value) for value in values]
     args.extend(argument(k, v) for k, v in named_values.items())
-    return node(0x97, field(name), bytes([bool(args)]), *args)
+    return _annotation(name, args)
+
+
+def effects(limit):
+    """Declare the checked scalar effect limit of a NIL function."""
+    if not isinstance(limit, str) or limit not in ("none", "output"):
+        raise ValueError("effect limit must be 'none' or 'output'")
+    return _annotation("effects", [field("") + field("symbol") + field(limit)])
 
 
 def decorate(declaration, *attributes):

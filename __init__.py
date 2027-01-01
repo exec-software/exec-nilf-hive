@@ -15,7 +15,7 @@ from .visits import capture_visits, compare_visits
 from .stream import LiveBuffer
 from .journal import LiveJournal
 from .graph import GRAPH_VERSION, Graph, Value, kernel
-from .hvb import annotation, ensures, link, module, record
+from .hvb import annotation, effects, ensures, link, module, record
 
 REVISION = 1
 
@@ -25,7 +25,7 @@ __all__ = ["REVISION", "GRAPH_VERSION", "Binary", "Call", "Graph", "LiveBuffer",
            "capture_visits", "compare_visits",
            "Rejected", "Source", "Value", "alloc",
            "all_of", "annotation", "any_of", "array", "asm", "attempt", "borrow", "branch", "break_if",
-           "call", "cell", "check", "choose", "current", "ensures", "fn",
+           "call", "cell", "check", "choose", "current", "effects", "ensures", "fn",
            "format_text", "free", "invoke", "kernel", "link", "live_enabled", "reload_point", "reload_run", "reload_version", "loop", "managed", "module",
            "move", "nil_import", "owned", "raise_", "record", "ref", "ret", "rethrow",
            "scope", "scratchpad", "select", "show", "span", "state", "struct", "test", "TraceError", "tuple_", "unit",

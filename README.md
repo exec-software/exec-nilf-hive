@@ -390,6 +390,35 @@ reference. `Graph` exposes the same primitives with explicit handles and
 regions. Use `call` for a returned value and `invoke` to discard a result.
 The checker rejects a binding of a void call before code generation.
 
+## Checked effect limits
+
+Declare a scalar calculation with `effects("none")`. A function with
+`effects("output")` may also print individual scalars.
+
+```python
+from hive import effects, fn, show, unit
+
+@fn(annotations=[effects("none")])
+def adjust(x):
+    return x + 1
+
+@fn(annotations=[effects("output")])
+def main():
+    show(adjust(41))
+    return 0
+
+source = unit(adjust, main)
+```
+
+The compiler checks direct calls transitively. Moving the print into
+`adjust` violates its limit. Use `nilcompiler --analyze` to inspect
+`reflection.effects`. Disabling effects rejects annotated declarations.
+These limits confer no host permissions. The separate effect links in
+a graph order operations within the graph.
+
+Use the helper for a symbol argument. The generic `annotation` encoder
+keeps Python strings as text, including the word `"none"`.
+
 ## Structured values and tests
 
 ```python
