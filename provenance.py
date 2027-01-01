@@ -155,7 +155,10 @@ class Provenance:
         return dict(asset=asset, offset=offset, length=length)
 
     def _add_edge(self, edge):
-        size = self._metadata_bytes + len(_encode(edge)) + 1
+        self._append_checked(edge, len(_encode(edge)) + 1)
+
+    def _append_checked(self, edge, cost):
+        size = self._metadata_bytes + cost
         _require(len(self._edges) < _MAX_EDGES and size <= _MAX, "too many provenance edges")
         self._edges.append(edge)
         self._metadata_bytes = size
@@ -176,9 +179,27 @@ class Provenance:
     def derive(self, name, offset, length, *, source, source_offset, source_length):
         """Map a final span to the entire contributing input span, e.g. a drawing record."""
         self._editable()
+        self._add_edge(self._derived(name, source, offset, length, source_offset, source_length))
+
+    def _derived(self, name, source, offset, length, source_offset, source_length):
         edge = self._range(name, offset, length)
         parent = self._range(source, source_offset, source_length)
-        self._add_edge(dict(edge, source=parent))
+        return dict(edge, source=parent)
+
+    def _derive_map(self, name, source, spans, previous):
+        """Reuse checked, immutable edges only under identical asset names and bounds."""
+        self._editable()
+        layout = name, self.view(name).size, source, self.view(source).size
+        cache = previous[1] if previous and previous[0] == layout else {}
+        current = {}
+        for row in spans:
+            checked = cache.get(row)
+            if checked is None:
+                edge = self._derived(name, source, *row)
+                checked = edge, len(_encode(edge)) + 1
+            self._append_checked(*checked)
+            current[row] = checked
+        return layout, current
 
     def _compile(self):
         if self._ranges is not None:
