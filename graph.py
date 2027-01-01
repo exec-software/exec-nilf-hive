@@ -30,6 +30,23 @@ OP = {name: int(value, 16) for name, value in
       re.findall(r"HVB\((\w+),\s*(0x[0-9a-f]+)\)", _TABLE)}
 GRAPH_VERSION = 1
 
+# Operator tokens are distinct from instruction opcodes. See valid_operator
+# in hive_binary.cpp. Unary negation shares the subtraction token.
+RANGE = 11
+ADD, SUB, MUL, DIV, REM = 13, 14, 15, 16, 17
+EQ, NE, LT, GT, LE, GE = 19, 20, 21, 22, 23, 24
+SHL, SHR, BIT_AND, BIT_OR = 25, 26, 27, 29
+MOD, BIT_XOR, BIT_NOT, NOT = 84, 85, 86, 87
+NEG = SUB
+
+# Only strict operators are valid edits. Keep names for reading older
+# graphs with short-circuit tokens, which new graph bodies reject.
+_BINARY = {"+": ADD, "-": SUB, "*": MUL, "/": DIV, "%": REM, "==": EQ, "!=": NE,
+           "<": LT, ">": GT, "<=": LE, ">=": GE, "<<": SHL, ">>": SHR,
+           "&": BIT_AND, "|": BIT_OR, "^": BIT_XOR}
+_OPERATOR_NAMES = {value: name for name, value in _BINARY.items()}
+_OPERATOR_NAMES.update({RANGE: "..", MOD: "mod", BIT_NOT: "~", NOT: "not", 28: "&&", 30: "||"})
+
 
 def uint(n: int) -> bytes:
     if type(n) is not int or not 0 <= n < 1 << 64:
@@ -83,36 +100,36 @@ class Value:
                         "for a strict choice, choose(test, yes_fn, no_fn) to guard the arms, "
                         "or branch for a statement")
 
-    def __add__(self, rhs): return self.graph.binary(13, self, rhs)
-    def __radd__(self, lhs): return self.graph.binary(13, lhs, self)
-    def __sub__(self, rhs): return self.graph.binary(14, self, rhs)
-    def __rsub__(self, lhs): return self.graph.binary(14, lhs, self)
-    def __mul__(self, rhs): return self.graph.binary(15, self, rhs)
-    def __rmul__(self, lhs): return self.graph.binary(15, lhs, self)
-    def __truediv__(self, rhs): return self.graph.binary(16, self, rhs)
-    def __rtruediv__(self, lhs): return self.graph.binary(16, lhs, self)
+    def __add__(self, rhs): return self.graph.binary(ADD, self, rhs)
+    def __radd__(self, lhs): return self.graph.binary(ADD, lhs, self)
+    def __sub__(self, rhs): return self.graph.binary(SUB, self, rhs)
+    def __rsub__(self, lhs): return self.graph.binary(SUB, lhs, self)
+    def __mul__(self, rhs): return self.graph.binary(MUL, self, rhs)
+    def __rmul__(self, lhs): return self.graph.binary(MUL, lhs, self)
+    def __truediv__(self, rhs): return self.graph.binary(DIV, self, rhs)
+    def __rtruediv__(self, lhs): return self.graph.binary(DIV, lhs, self)
     def __floordiv__(self, rhs): return self / rhs
-    def __rfloordiv__(self, lhs): return self.graph.binary(16, lhs, self)
-    def __mod__(self, rhs): return self.graph.binary(17, self, rhs)
-    def __rmod__(self, lhs): return self.graph.binary(17, lhs, self)
-    def __eq__(self, rhs): return self.graph.binary(19, self, rhs)
-    def __ne__(self, rhs): return self.graph.binary(20, self, rhs)
-    def __lt__(self, rhs): return self.graph.binary(21, self, rhs)
-    def __gt__(self, rhs): return self.graph.binary(22, self, rhs)
-    def __le__(self, rhs): return self.graph.binary(23, self, rhs)
-    def __ge__(self, rhs): return self.graph.binary(24, self, rhs)
-    def __lshift__(self, rhs): return self.graph.binary(25, self, rhs)
-    def __rlshift__(self, lhs): return self.graph.binary(25, lhs, self)
-    def __rshift__(self, rhs): return self.graph.binary(26, self, rhs)
-    def __rrshift__(self, lhs): return self.graph.binary(26, lhs, self)
-    def __and__(self, rhs): return self.graph.binary(27, self, rhs)
-    def __rand__(self, lhs): return self.graph.binary(27, lhs, self)
-    def __or__(self, rhs): return self.graph.binary(29, self, rhs)
-    def __ror__(self, lhs): return self.graph.binary(29, lhs, self)
-    def __xor__(self, rhs): return self.graph.binary(85, self, rhs)
-    def __rxor__(self, lhs): return self.graph.binary(85, lhs, self)
-    def __neg__(self): return self.graph.unary(14, self)
-    def __invert__(self): return self.graph.unary(86, self)
+    def __rfloordiv__(self, lhs): return self.graph.binary(DIV, lhs, self)
+    def __mod__(self, rhs): return self.graph.binary(REM, self, rhs)
+    def __rmod__(self, lhs): return self.graph.binary(REM, lhs, self)
+    def __eq__(self, rhs): return self.graph.binary(EQ, self, rhs)
+    def __ne__(self, rhs): return self.graph.binary(NE, self, rhs)
+    def __lt__(self, rhs): return self.graph.binary(LT, self, rhs)
+    def __gt__(self, rhs): return self.graph.binary(GT, self, rhs)
+    def __le__(self, rhs): return self.graph.binary(LE, self, rhs)
+    def __ge__(self, rhs): return self.graph.binary(GE, self, rhs)
+    def __lshift__(self, rhs): return self.graph.binary(SHL, self, rhs)
+    def __rlshift__(self, lhs): return self.graph.binary(SHL, lhs, self)
+    def __rshift__(self, rhs): return self.graph.binary(SHR, self, rhs)
+    def __rrshift__(self, lhs): return self.graph.binary(SHR, lhs, self)
+    def __and__(self, rhs): return self.graph.binary(BIT_AND, self, rhs)
+    def __rand__(self, lhs): return self.graph.binary(BIT_AND, lhs, self)
+    def __or__(self, rhs): return self.graph.binary(BIT_OR, self, rhs)
+    def __ror__(self, lhs): return self.graph.binary(BIT_OR, lhs, self)
+    def __xor__(self, rhs): return self.graph.binary(BIT_XOR, self, rhs)
+    def __rxor__(self, lhs): return self.graph.binary(BIT_XOR, lhs, self)
+    def __neg__(self): return self.graph.unary(NEG, self)
+    def __invert__(self): return self.graph.unary(BIT_NOT, self)
     def __getitem__(self, i): return self.graph.load(self, i)
     def __setitem__(self, i, v): self.graph.write(self, i, v)
     def cast(self, kind): return self.graph._emit("g_cast", self.graph._use(self), field(kind))
@@ -261,9 +278,13 @@ class Graph:
 
     def __call__(self, scalar):
         """Create a fresh literal ID, even when implicit operands are shared."""
+        if isinstance(scalar, Value):
+            raise TypeError("already a graph Value. Use it directly in this graph "
+                            "or use g.call(name, ...) to call another function")
         return self._emit(*literal(scalar))
 
     def binary(self, op, left, right):
+        """Combine two values with a token from hive.graph, e.g. binary(EQ, a, b)."""
         # 28 and 30 spell && and || but cannot short-circuit here: both operands
         # are bindings the graph has already evaluated. Refuse them by name.
         if op in (28, 30):
@@ -278,6 +299,7 @@ class Graph:
         return self._emit("g_unary", bytes([op]), self._use(value))
 
     def select(self, test, yes, no):
+        """Strict choice. Both arms run. Use choose to guard a call such as unwrap."""
         if callable(yes) or callable(no):
             arm = "yes" if callable(yes) else "no"
             raise TypeError(f"select requires eager values, got a callable for {arm}. "
@@ -330,10 +352,27 @@ class Graph:
         return self._emit(op, uint(len(values)), *(self._use(x) for x in values), effect=True)
 
     def array(self, *values, kind=None):
+        """Build an array. For kind="u8", cast plain integers in 0..255 to bytes.
+
+        Use g.array(*payload, kind="u8") for Python bytes. Explicit graph
+        values retain their types and must already be u8.
+        """
         if kind is not None:
             if len(values) > 65536:
                 raise ValueError("too many graph aggregate elements")
-            return self._emit("g_typed_array", field(kind), uint(len(values)),
+            element = field(kind)
+            if element == field("u8"):
+                # Check the entire input before allocating literal or cast IDs.
+                for index, value in enumerate(values):
+                    if isinstance(value, Value):
+                        self._use(value)
+                    elif type(value) is not int:
+                        raise TypeError(f"u8 array element {index} requires an int or graph Value")
+                    elif not 0 <= value <= 255:
+                        raise ValueError(f"u8 array element {index} outside 0..255")
+                values = tuple(self._emit("g_cast", self._use(x), element) if type(x) is int else x
+                               for x in values)
+            return self._emit("g_typed_array", element, uint(len(values)),
                               *(self._use(x) for x in values), effect=True)
         return self._aggregate("g_array", values)
 
@@ -478,7 +517,11 @@ class Graph:
         self._done = "raise"
 
     def choose(self, predicate, yes_fn, no_fn):
-        """Trace two value-producing arms. Only the selected arm runs in NIL."""
+        """Trace both builders now. NIL runs only the selected arm.
+
+        To guard unwrap, build it inside the callback, for example
+        g.choose(ok, lambda: result.method("unwrap"), lambda: "").
+        """
         if not callable(yes_fn) or not callable(no_fn):
             arm = "no_fn" if callable(yes_fn) else "yes_fn"
             raise TypeError("choose requires two callable arms. Supply a zero-argument function "

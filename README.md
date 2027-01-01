@@ -256,6 +256,29 @@ and restore it in one VM. See [the decision for NIL-0264](docs/adr/0034-counted-
 
 ### Graph operations and control flow
 
+Use `link("nil.std.core", glob=True)` to bring exported names into scope.
+Set `public=True` separately to re-export the import. For an associated
+function include its type, as in
+`g.call("nil::std::core::Convert::i64_to_text", n)`. For an instance
+method use `result.method("is_ok")` or `g.apply("get", 0, receiver=items)`.
+
+**Both inputs to `select` have already run.** Guard an unwrap inside a
+`choose` callback. Creating the unwrapped value before the choice can
+raise even on the path where you wanted a fallback.
+
+```python
+content = g.choose(result.method("is_ok"),
+                   lambda: result.method("unwrap"), lambda: g(""))
+```
+
+Write `a == b` directly on graph values or use `g.binary(EQ, a, b)`
+with `from hive.graph import EQ`. Named tokens also cover `NE`, `ADD`,
+`SUB`, `MUL`, `DIV`, `REM`, `MOD`, shifts, comparisons and bitwise operators.
+For a small fixture `g.array(0, 128, 255, kind="u8")` checks and casts
+the literal bytes. Load larger assets through a bounded file read.
+Use `python3 -m hive FILE FUNCTION ID --slice down` for consumers and
+`python3 -m hive FILE --diff OTHER` for the edited sites.
+
 Use `@fn(share_literals=True)`, `scratchpad(share_literals=True)` or
 `Graph(..., share_literals=True)` to reuse implicit integer and Boolean
 operands in a hot function. For
@@ -490,12 +513,65 @@ Use `asm(target, template, *inputs, output=cell_ref)` for the native-only
 bounded inline assembly subset. Inputs and the output cell hold i64.
 The NIL checker validates the target and instruction template.
 
+## Inspect an asset as a graph
+
+A `.hvd` snapshot stores rows of a BGR24 image or 4096-byte pages of
+UTF-8 or opaque data. A span is its logical position. Equal spans can
+share a payload. A source program remains a separate `.hvb` file.
+Use `PYTHONPATH=/path/to/sdk/hive.zip` with an installed SDK.
+
+```python
+from hive.data import DataGraph
+
+water = bytes.fromhex("332211c0b0a0")
+snow = bytes.fromhex("ffffff000000")
+a = DataGraph.bgr24(2, 3, water + snow + water)
+b = a.replace(2, snow)
+assert a.inspect(2)["users"] == [0, 2]
+assert a.pixel(0, 2)["rgb"] == "112233"
+assert a.locate(13)["wire_byte"] == 33
+assert a.diff(b)["changed"] == [2]
+a.save("a.hvd")
+b.save("b.hvd")
+print(a.sha256, b.sha256)
+```
+
+With the two trusted digests above in `A` and `B`, query the graph, export
+a picture and watch one Hivemind reader use both images in a running VM.
+
+```sh
+python3 -m hive.data inspect a.hvd --expect "$A" --pixel 0 2
+python3 -m hive.data inspect a.hvd --span 2 --limit 8
+python3 -m hive.data diff a.hvd b.hvd
+python3 -m hive.data export a.hvd --expect "$A" --format png -o a.png
+python3 -m hive.data replay a.hvd b.hvd --expect "$A" --expect-other "$B" --pixel 0 2
+```
+
+Replay needs the matched POSIX SDK. It runs the original, checks that the
+second image fails under the old pin, applies the new pin and restores the
+original. All four receipts carry the same process and code generation.
+Import `nil.std.hive.data` to call
+`nil::std::hive::hive_data_pixel(blob, pin, x, y)` from your own program.
+It verifies the entire encoded blob on each probe, then returns packed
+RGB or −1. Keep the expected digest in a separately trusted place.
+A digest in a writable neighboring file offers no publisher authentication.
+
+Use `pack note.txt --kind utf8 -o note.hvd` and
+`export note.hvd --format txt -o restored.txt` after `python3 -m hive.data`.
+For an existing binary file use `--kind bytes` and `--format raw`.
+For an image, pack a top-down BGR raster with `--kind bgr24 --width W --height H`.
+Use `inspect --offset N` for a logical byte or `export --format raw --span N`
+to retrieve just one span. Change it with
+`replace a.hvd --expect "$A" --span 2 --from-file row.bin -o c.hvd`.
+Outputs must be new files. Logical size is bounded at 8 MiB.
+See the [wire layout and trust model](docs/adr/0040-data-graphs.md).
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.
 An embedded quote, backslash or newline needs no source-language escape.
-The wire preserves arbitrary bytes, including NUL. Native NIL text still
-has a NUL restriction. For binary I/O use the standard library's byte APIs.
+The wire, VM, hosted JIT and linked programs preserve arbitrary bytes,
+including NUL. For binary I/O use the standard library's byte APIs.
 
 The `hive.hvb` module constructs binary syntax trees. For example,
 `markup("<p>", ref("message"), "</p>")` uses that module's identifier
@@ -1253,6 +1329,15 @@ a standalone module and an inline fragment in the same compilation.
 
 ## Live edits and probes
 
+For a constrained editing session, give the host a reviewed project
+and pass `integer_limits={("palette.hvb", "shade", 3): (0, 255)}` to
+`LiveBuffer`. Only that integer operand may change. All other project
+bytes stay fixed. An empty mapping locks every file. A denied batch
+raises `PermissionError` before staging, compilation or journaling.
+Ordinary sessions omit the option. The [edit policy](docs/adr/0041-limited-live-edits.md)
+controls submissions through the buffer. Keep the host, SDK and project
+directory trusted and give a proposer only the submission interface.
+
 Run a development session once on a POSIX host with Python 3 and a matching
 NIL SDK. Set `NIL_SDK` to the framework checkout or extracted SDK directory.
 For an extracted SDK also set `PYTHONPATH="$NIL_SDK/hive.zip"`. Try the
@@ -1962,8 +2047,8 @@ program = unit(module("counter"), frames, main)
 ```
 
 The declaration accepts `i32`, `i64`, `u8`, `f64`, `bool` and `text`.
-Text can contain arbitrary bytes in HVB and the VM. The native text ABI
-rejects embedded NUL. Graph instructions `get_global` (0x76) and
+Hosted execution preserves the entire text value, including bytes after
+a NUL. Freestanding text still excludes NUL. Graph instructions `get_global` (0x76) and
 `set_global` (0x77) refer to a declaration in the same module by its
 unqualified name. `Source.node()` reports that name in `target`.
 

@@ -143,8 +143,12 @@ def managed(value, release):
     return call("managed", value, ref(release))
 
 
-def link(module):
-    return node(0x15, field(module.replace(".", "::")))
+def link(module, *, public=False, glob=False):
+    """Import a module. Set glob to import all names and public to re-export."""
+    if type(public) is not bool or type(glob) is not bool:
+        raise TypeError("public and glob must be booleans")
+    return node(0x15, b"\xf4" if public else b"", field(module.replace(".", "::")),
+                b"\xf3" if glob else b"")
 
 
 def module(name):
