@@ -1,4 +1,4 @@
-"""Keep fixed-layout data graphs live across edits. Publish only on explicit freeze."""
+"""Keep fixed-size data graphs live across edits. Publish only on explicit freeze."""
 
 from __future__ import annotations
 
@@ -6,18 +6,44 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from struct import Struct
 
-from .data import _index
+from .data import _MAX, _index
 from .incremental import _attach, _configuration, _different, _render
-from .provenance import Provenance, _MAX_ASSETS, _name, _require
+from .provenance import Provenance, _MAX_ASSETS, _MAX_EDGES, _name, _positive, _require
 from .regression import MAX_REPORT_BYTES
 from .views import AssetView
+
+
+# Session slots are at most 64 MiB. Store history as compact, immutable
+# coordinates, independent of the current source binding and HVP1 manifest.
+_SPAN = Struct("<4I")
+
+
+def _mapping(rows, output, source, limit):
+    """Normalize a complete last-writer map. Uncovered bytes stay unattributed."""
+    checked = []
+    for row in rows:
+        _require(len(checked) < limit, "too many projection ranges")
+        _require(type(row) in (list, tuple) and len(row) == 4, "expected four projection coordinates")
+        at, width, start, length = row
+        output._range(at, _positive(width, _MAX, "output length"))
+        source._range(start, _positive(length, _MAX, "source length"))
+        checked.append((at, width, start, length))
+    data = bytearray()
+    end = 0
+    for row in sorted(checked):
+        _require(row[0] >= end, "overlapping projection ranges")
+        data.extend(_SPAN.pack(*row))
+        end = row[0] + row[1]
+    return bytes(data)
 
 
 @dataclass(frozen=True)
 class _State:
     bindings: dict
     archives: dict
+    mappings: dict
 
 
 class _Dependencies:
@@ -58,18 +84,42 @@ class DataSession:
     to (fresh name, deterministic bytes transform). Keep the original
     capture and its views open until the session closes. Slots are always
     addressed by their original names. No archive code is executed.
+
+    For a moving output, map its template slot in projections to
+    (fresh name, source slot, project). The host callback receives
+    (previous output, previous source, next source) as views and returns
+    (disjoint byte edits, complete last-writer map).
+    Map entries are (output offset, length, source offset, length).
+    The initial call must preserve the template's bytes.
     """
 
-    def __init__(self, book, *, sources, targets, history=8):
+    def __init__(self, book, *, sources, targets, projections=None, history=8):
         _require(isinstance(book, Provenance), "expected a provenance capture")
         _require(type(sources) is dict and sources, "expected named source slots")
         _index(history, 33, "history")
         self._base = book.fork()
         initial = {name: name for name in sources}
-        self._order, names, self._transforms = _configuration(self._base, initial, targets)
+        projections = {} if projections is None else projections
+        _require(type(projections) is dict, "expected named projections")
+        if projections and type(targets) is dict and not targets:
+            self._base._compile()
+            self._order, names, self._transforms = [], initial.copy(), {}
+        else:
+            self._order, names, self._transforms = _configuration(self._base, initial, targets)
         self._scratch = sources.copy()
         self._outputs = {k: names[k] for k in self._order}
         reserved = set(self._base._assets) | set(self._outputs.values())
+        self._projections = {}
+        for slot, entry in projections.items():
+            _require(_name(slot) not in names, "ambiguous projection slot")
+            _require(type(entry) is tuple and len(entry) == 3 and callable(entry[2]),
+                     "expected a new name, a source slot and a projection")
+            name, source, project = entry
+            _require(_name(name) not in reserved, "duplicate destination asset")
+            _require(_name(source) in sources, "expected a projection source slot")
+            reserved.add(name)
+            self._projections[slot] = (source, project)
+            names[slot] = self._outputs[slot] = name
         for name in sources.values():
             _require(_name(name) not in reserved, "duplicate scratch name")
             reserved.add(name)
@@ -91,7 +141,9 @@ class DataSession:
         self._busy = False
         self._revision = 0
         self._state = None
-        self._activate(_State(initial, archives))
+        self._checked = {}
+        mappings = self._project(archives, {})
+        self._activate(_State(initial, archives, mappings))
 
     def __enter__(self):
         self._check()
@@ -105,9 +157,11 @@ class DataSession:
         self._undo.clear()
         self._redo.clear()
         self._transforms.clear()
+        self._projections.clear()
+        self._checked.clear()
         self._links.clear()
         self._views.clear()
-        self._state = self._base = self._book = None
+        self._state = self._base = self._book = self._template = None
 
     def _check(self):
         _require(self._state is not None, "closed data session")
@@ -128,25 +182,77 @@ class DataSession:
         finally:
             self._busy = False
 
+    def _project(self, archives, stats):
+        """Stage terminal projections alongside fixed targets, before committing either."""
+        mappings = {}
+        remaining = _MAX_EDGES - len(self._base._edges) - sum(
+            len(self._base._ranges[slot][1]) for slot in self._order)
+        for slot, (source, project) in self._projections.items():
+            output, current = archives[slot], archives[source]
+            initial = self._state is None
+            previous = current if initial else self._state.archives[source]
+            run = initial or previous.root_sha256 != current.root_sha256
+            rendered = changed = changed_ranges = patches = 0
+            if run:
+                view = self._base.view(slot) if initial else self.view(slot)
+                old = self._base.view(source) if initial else self.view(source)
+                edits, rows = project(view, old, old if initial else AssetView(current))
+                ordered = output._ordered_edits(edits)
+                mapping = _mapping(rows, output, current, remaining)
+                for at, end, data in ordered:
+                    rendered += len(data)
+                    before = view.read(at, end - at)
+                    if before != data:
+                        changed += sum(a != b for a, b in zip(before, data))
+                        changed_ranges += 1
+                _require(not initial or not changed, "initial projection changed template bytes")
+                patches = len(ordered)
+                if changed:
+                    archives[slot] = output._overlay(ordered)
+            else:
+                mapping = self._state.mappings[slot]
+            ranges = len(mapping) // _SPAN.size
+            remaining -= ranges
+            _require(remaining >= 0, "too many projection ranges")
+            mappings[slot] = mapping
+            stats[slot] = dict(asset=self._outputs[slot], root_sha256=archives[slot].root_sha256,
+                               ranges=ranges, projected=run, patches=patches, recomputed_bytes=rendered,
+                               changed_ranges=changed_ranges, changed_bytes=changed,
+                               changed_segments=output.diff(archives[slot])["total"])
+        return mappings
+
     def _activate(self, state):
-        """Prepare a complete binding change before making any of it visible."""
+        """Prepare a complete binding or visibility change before publishing any of it."""
         views = {name: AssetView(archive) for name, archive in state.archives.items()}
         names = {**state.bindings, **self._outputs}
-        if self._state is None or state.bindings != self._state.bindings:
-            book = self._base.fork()
+        rebind = self._state is None or state.bindings != self._state.bindings
+        if rebind:
+            # Reuse fixed edges across moving footprints. Only baseline views
+            # live in this template, so it cannot pin an old scratch revision.
+            template = self._base.fork()
             for slot, name in state.bindings.items():
                 if name == self._scratch[slot]:
-                    # A scratch buffer has no observed writer. The original
-                    # captured input and all its direct evidence stay intact.
-                    book.asset(name, views[slot])
+                    template.asset(name, self._base.view(slot))
             for slot in self._order:
-                _attach(book, names[slot], views[slot], self._base._ranges[slot][1], names)
-            book._compile()
+                _attach(template, names[slot], self._base.view(slot), self._base._ranges[slot][1], names)
         else:
-            # Layout and bindings are identical. Keep the compiled range index.
+            template = self._template
+        if rebind or state.mappings != self._state.mappings:
+            book = template.fork()
+            checked = {}
+            for slot, mapping in state.mappings.items():
+                source, _ = self._projections[slot]
+                book.asset(names[slot], views[slot])
+                checked[slot] = book._derive_map(names[slot], names[source], _SPAN.iter_unpack(mapping),
+                                                 self._checked.get(slot))
+            book._compile()
+            self._checked = checked
+        else:
             book = self._book
-            book._assets.update({names[k]: v for k, v in views.items() if names[k] not in self._base._assets})
-        self._book, self._state, self._views = book, state, views
+        # All slots have fixed sizes. The checked index remains valid for
+        # new contents, even when an output has no attributed ranges at all.
+        book._assets.update({names[k]: v for k, v in views.items() if names[k] not in self._base._assets})
+        self._book, self._state, self._views, self._template = book, state, views, template
 
     def view(self, slot):
         """Get a selection view scoped to the current revision."""
@@ -199,8 +305,9 @@ class DataSession:
                                ranges=count, recomputed=calls, reused=count - calls,
                                recomputed_bytes=rendered, changed_ranges=len(edits), changed_bytes=changed,
                                changed_segments=view.archive.diff(archives[slot])["total"])
+        mappings = self._project(archives, stats)
         previous = self._state
-        self._activate(_State(bindings, archives))
+        self._activate(_State(bindings, archives, mappings))
         self._undo.append(previous)
         self._redo.clear()
         return self._advance(stats)

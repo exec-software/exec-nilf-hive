@@ -918,6 +918,36 @@ only on explicit freeze to a new path. A standalone
 `archive.overlay([(offset, data)])` provides the same in-memory edits
 without provenance. See [session limits and lifetimes](docs/adr/0054-data-sessions.md).
 
+### Move an output to a different range
+
+A source can change where it writes. Supply a terminal projection to
+replace the visibility map on a fixed-size template. This example uses
+Stillwater's host code and a tick recorded with `--with-background`.
+
+```python
+from hive.data_session import DataSession
+from motion_tracks import open_tracks, track_targets
+from motion_pixels import frame_projection
+
+with open_tracks("tick.hva", expected=root, incremental=True) as (book, _):
+    frame = ("preview-frame", "before-commands", frame_projection(book))
+    with DataSession(book, sources={"before-commands": "draft-commands"},
+                     targets=track_targets(), projections={"before-frame": frame}) as live:
+        delta = live.bind({"before-commands": "edited-commands"}, expected_revision=0)
+        pixel = live.view("before-frame").pixel(0, 378, 171)
+        print(pixel.value, live.trace("before-frame", pixel)["status"])
+        print(delta["targets"]["before-frame"])
+```
+
+The callback receives three views in order, the previous output,
+previous input and next input. Return disjoint `(offset, bytes)` edits
+and a **complete** list of current `(output_offset, output_length,
+source_offset, source_length)` spans. At startup the inputs are the
+same and the template bytes must stay unchanged. Include unchanged
+visible owners in every map. Omitted ranges lose their writer. Undo
+and redo restore bytes and ownership together.
+See [moving projections](docs/adr/0055-moving-projections.md).
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.
