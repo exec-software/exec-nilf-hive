@@ -73,6 +73,35 @@ def pack(source, output):
         return _write(output, size, graphs())
 
 
+def pack_chunks(chunks, output, *, size):
+    """Pack a byte stream of known length without staging the unwrapped file."""
+    if type(size) is not int:
+        raise TypeError("expected an integer byte count")
+    _count(size)
+
+    def graphs():
+        remaining = size
+        buf = bytearray()
+        for block in chunks:
+            if type(block) is not bytes or len(block) > remaining:
+                raise ValueError("expected immutable byte chunks within the declared length")
+            remaining -= len(block)
+            view = memoryview(block)
+            while view:
+                take = min(len(view), _SEGMENT - len(buf))
+                buf.extend(view[:take])
+                view = view[take:]
+                if len(buf) == _SEGMENT:
+                    yield DataGraph.pack(bytes(buf))
+                    buf.clear()
+        if remaining:
+            raise ValueError("incomplete byte stream")
+        if buf:
+            yield DataGraph.pack(bytes(buf))
+
+    return _write(output, size, graphs())
+
+
 class DataArchive:
     """Use with DataArchive.open(path, expected=pin). Each access checks the leaf it reads."""
 
@@ -130,7 +159,11 @@ class DataArchive:
         """Follow a file offset through its segment to the shared physical page."""
         _index(offset, self.size, "offset")
         index, within = divmod(offset, _SEGMENT)
-        graph = self.segment(index)
+        return self._location(index, within, self.segment(index))
+
+    def _location(self, index, within, graph):
+        """Map a previously checked segment without re-reading its physical bytes."""
+        offset = index * _SEGMENT + within
         page = graph.locate(within)
         pos = self._locations[self._edges[index]][0]
         return dict(offset=offset, segment=index, within=within, sha256=graph.sha256,
@@ -143,12 +176,13 @@ class DataArchive:
         _index(length, self.size - offset + 1, "length")
         return offset + length
 
-    def _chunks(self, offset, end):
+    def _chunks(self, offset, end, *, segment=None):
+        load = self.segment if segment is None else segment
         while offset < end:
             index, within = divmod(offset, _SEGMENT)
-            graph = self.segment(index)
+            graph = load(index)
             take = min(end - offset, graph.size - within)
-            yield graph.raw()[within:within + take]
+            yield graph.read(within, take)
             offset += take
 
     def read(self, offset, length):
