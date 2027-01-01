@@ -2490,6 +2490,11 @@ python3 -m hive.recover trial.hivejournal --snapshot 2
   out of source control. It records no VM memory, UI events, launch options
   or external files. Keep SQLite companion files alongside it after a crash
   so SQLite can recover an interrupted transaction. Only resume trusted code.
+* On macOS writers also create an empty owner-only file beside the journal.
+  For example, a writer for `trial.hivejournal` uses
+  `trial.hivejournal.hive-lock`. Leave that file in place. Closing the
+  editor or exiting releases the lock. The file contains no recovery data
+  and opening a journal for inspection never creates it.
 
 ### Compare graph revisions
 

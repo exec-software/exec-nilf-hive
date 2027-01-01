@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
 from types import MappingProxyType
 
@@ -63,6 +64,14 @@ def _identity(path):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("expected a regular journal file without hard links")
     return info.st_dev, info.st_ino
+
+
+def _opened_identity(path, fd):
+    info = os.fstat(fd)
+    identity = _identity(path)
+    if identity != (info.st_dev, info.st_ino):
+        raise RuntimeError("source journal replaced during open")
+    return identity
 
 
 @contextmanager
@@ -210,18 +219,37 @@ class _Writer:
         _, self.names, self.history_limit, self.byte_limit = _read_header(header)
         self.refs, self.sizes, self.head = {}, {}, None
         self.branch = False
+        # Darwin's whole-file flock conflicts with SQLite's byte-range locks.
+        # Keep a stable sibling inode there. Linux must still exclude writers
+        # using older SDKs, which lock the database itself.
+        sibling = sys.platform == "darwin"
+        self._lock_path = path.with_name(path.name + ".hive-lock") if sibling else path
         flags = os.O_RDWR | os.O_NOFOLLOW
-        if create:
+        if sibling:
+            flags |= os.O_CREAT | os.O_NONBLOCK
+        elif create:
             flags |= os.O_CREAT | os.O_EXCL
-        self.fd = os.open(path, flags, 0o600)
+        self.fd = os.open(self._lock_path, flags, 0o600)
         try:
+            self._lock_identity = _opened_identity(self._lock_path, self.fd)
+            if sibling:
+                info = os.fstat(self.fd)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o077 or info.st_size:
+                    raise ValueError("expected an empty private journal lock file")
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise RuntimeError("another live buffer owns this journal") from exc
-            self.identity = _identity(path)
-            if not os.path.samestat(os.fstat(self.fd), path.lstat()):
-                raise RuntimeError("source journal replaced during open")
+            if sibling and create:
+                # Reserve a new owner-only file before SQLite opens it in rw mode.
+                fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    self.identity = _opened_identity(path, fd)
+                finally:
+                    os.close(fd)
+            else:
+                self.identity = _identity(path) if sibling else self._lock_identity
+            self._check_owner()
             if create:
                 with _database(path, write=True) as db:
                     db.execute("CREATE TABLE project(id INTEGER PRIMARY KEY, header BLOB NOT NULL)")
@@ -258,9 +286,13 @@ class _Writer:
             os.close(self.fd)
             self.fd = None
 
-    def record(self, files):
-        if self.fd is None or _identity(self.path) != self.identity:
+    def _check_owner(self):
+        if (self.fd is None or _identity(self.path) != self.identity or
+                (self._lock_path != self.path and _identity(self._lock_path) != self._lock_identity)):
             raise RuntimeError("source journal was closed or replaced")
+
+    def record(self, files):
+        self._check_owner()
         keys = tuple(hashlib.sha256(files[name]).digest() for name in self.names)
         if self.head and not self.branch and keys == self.refs[self.head[0]]:
             return self.head[0]
