@@ -11,10 +11,10 @@ from dataclasses import dataclass
 from inspect import Parameter, signature, iscoroutinefunction, isgeneratorfunction
 
 if __package__:
-    from .graph import Graph, OP, _global_name
+    from .graph import Graph, OP, _CallTarget, _global_name
     from .hvb import Expr, field, node, decorate, emit
 else:
-    from graph import Graph, OP, _global_name
+    from graph import Graph, OP, _CallTarget, _global_name
     from hvb import Expr, field, node, decorate, emit
 
 
@@ -24,7 +24,7 @@ _current = ContextVar("hive_graph", default=None)
 def current():
     graph = _current.get()
     if graph is None:
-        raise RuntimeError("graph operations require an active @fn body or scratchpad")
+        raise RuntimeError("graph operations require an active @fn, @test or scratchpad")
     return graph
 
 
@@ -138,6 +138,8 @@ def format_text(*parts): return current().format(*parts)
 def select(test, yes, no): return current().select(test, yes, no)
 def all_of(first, *rest): return current().all_of(first, *rest)
 def any_of(first, *rest): return current().any_of(first, *rest)
+def all_of_values(*values): return current().all_of_values(*values)
+def any_of_values(*values): return current().any_of_values(*values)
 def choose(predicate, yes_fn, no_fn): return current().choose(predicate, yes_fn, no_fn)
 def asm(target, template, *inputs, output=None):
     dest = output._slot if isinstance(output, ref) else output
@@ -179,12 +181,13 @@ def branch(test, yes, no=None): current().branch(test, yes, no)
 
 def unit(*declarations):
     """Join generated functions, module state, imports and binary declarations."""
-    if any(not isinstance(d, (Function, _Deferred, state, bytes, bytearray, memoryview)) for d in declarations):
+    if any(not isinstance(d, (Graph, Function, _Deferred, state, bytes, bytearray, memoryview))
+           for d in declarations):
         raise TypeError("expected a generated function, state or binary declaration")
     return b"".join(map(bytes, declarations))
 
 
-class _Callable:
+class _Callable(_CallTarget):
     def __bytes__(self):
         return self.data
 
@@ -323,7 +326,7 @@ def fn(body=None, *, public=False, name=None, annotations=(), proofs=(), generic
             args.append((p.name, "i32" if kind == "ref" else kind[4:], "ref"))
         else:
             args.append((p.name, kind))
-    symbol = name or body.__name__
+    symbol = _CallTarget._symbol(name or body.__name__)
     annotation = sig.return_annotation
     if defer:
         annotations, proofs, generics = tuple(annotations), tuple(proofs), tuple(generics)
@@ -375,7 +378,7 @@ class scratchpad:
     def __init__(self, *declarations, share_literals=False):
         if type(share_literals) is not bool:
             raise TypeError("share_literals must be a boolean")
-        if any(isinstance(d, _Callable) and d.name in ("main", b"main") for d in declarations):
+        if any(isinstance(d, _CallTarget) and d.name in ("main", b"main") for d in declarations):
             raise ValueError("scratchpad already supplies main")
         self._declarations = declarations
         self._share_literals = share_literals
@@ -413,7 +416,11 @@ class scratchpad:
 
 
 def test(description, *, kind="unit"):
-    """Build a standalone NIL test with its own graph ID space."""
+    """Build a standalone NIL test with its own graph ID space.
+
+    Use current().call(callee, ...) for a Graph declaration. Emit operations
+    on the test's current graph, never on a captured function builder.
+    """
     kinds = ("unit", "example", "property", "integration")
     if kind not in kinds:
         raise ValueError(f"unknown test kind {kind!r}")
@@ -437,5 +444,5 @@ def test(description, *, kind="unit"):
 def nil_import(name, args=(), result="i32", *, public=False):
     """Declare a callable with an implementation supplied by nillinker --bind-nil."""
     proto = Graph(name, args, result, public=public)
-    return Function(name, None if result == "void" else result,
+    return Function(proto.name, None if result == "void" else result,
                     node(OP["nil_import"], proto._header, field(result) if result else b""))

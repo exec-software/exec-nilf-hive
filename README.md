@@ -262,6 +262,39 @@ function include its type, as in
 `g.call("nil::std::core::Convert::i64_to_text", n)`. For an instance
 method use `result.method("is_ok")` or `g.apply("get", 0, receiver=items)`.
 
+You can pass a declaration directly as the target of `call`, `invoke` or
+`apply`. Emit on the **caller**. A test has its own caller and node IDs.
+
+```python
+from hive import Graph, check, current, fn, test, unit
+
+step = Graph("next_level", ["x"])
+step.ret(step.args[0] + 1)
+
+@fn(defer=True)
+def twice(x):
+    return x * 2
+
+entry = Graph()
+entry.print(entry.apply(twice, args=(entry.call(step, 20),)))
+entry.ret(0)
+
+@test("next level")
+def level_test():
+    check(current().call(step, 20) == 21)
+
+program = unit(step, twice, entry, level_test)
+```
+
+The target contributes only its declared name. This keeps deferred bodies
+untraced until needed. Include each local declaration in `unit` once.
+For an imported function, use its qualified name and the matching import.
+Use `invoke` for a discarded result. Only `apply` takes a list or tuple
+through `args=`, as an alternative to positional arguments. For example,
+`g.apply("get", receiver=lines, args=(i,))` reads the same element as
+`g.apply("get", i, receiver=lines)`. On `g.call(f, args=x)`, the name
+`args` belongs to the NIL function.
+
 **Both inputs to `select` have already run.** Guard an unwrap inside a
 `choose` callback. Creating the unwrapped value before the choice can
 raise even on the path where you wanted a fallback.
@@ -356,6 +389,24 @@ program = unit(shade, pixel)
 Writing `(x > 0).select(shade(x), 0)` calls `shade` even when the
 condition is false. This can matter for writes and faults as well as cost.
 
+Combine already computed Booleans with `all_of_values` or `any_of_values`.
+Both accept two or more conditions, including plain Boolean literals.
+The same methods are available on `Graph`. Each additional binding costs
+one strict selection. A call supplied as an argument runs even when the
+first argument already determines the result.
+
+```python
+from hive import all_of_values, any_of_values, fn
+
+@fn
+def on_screen(x, y) -> bool:
+    return all_of_values(x >= 0, x < 512, y >= 0, y < 288)
+
+@fn
+def outside(x, limit) -> bool:
+    return any_of_values(x < 0, x >= limit)
+```
+
 Use `all_of` and `any_of` for short-circuit conditions. Pass the first
 condition as a value and each later condition as a zero-argument builder.
 Keep the work you want to skip inside that builder.
@@ -439,7 +490,8 @@ The compiler checks direct calls transitively. Moving the print into
 These limits confer no host permissions. The separate effect links in
 a graph order operations within the graph.
 
-Use the helper for a symbol argument. The generic `annotation` encoder
+Use the [checked effect helper](docs/adr/0051-checked-effect-limits.md)
+for a symbol argument. The generic `annotation` encoder
 keeps Python strings as text, including the word `"none"`.
 
 ## Structured values and tests
@@ -565,6 +617,171 @@ to retrieve just one span. Change it with
 `replace a.hvd --expect "$A" --span 2 --from-file row.bin -o c.hvd`.
 Outputs must be new files. Logical size is bounded at 8 MiB.
 See the [wire layout and trust model](docs/adr/0040-data-graphs.md).
+
+### Edit a frame and reconstruct it
+
+Use `--kind tga` for a Stillwater frame or `--kind png` for an opaque,
+noninterlaced RGB8 PNG with just IHDR, IDAT and IEND. The SDK validates
+and decodes the image into the same row graph. The TGA round trip keeps
+the original bytes. PNG preserves pixel values and may recompress them.
+Use `--kind bytes` for exact preservation of any small file.
+
+```sh
+python3 -m hive.data pack frame.tga --kind tga -o frame.hvd
+# Use the returned sha256 as A for this trusted capture.
+python3 -m hive.data set-pixel frame.hvd --expect "$A" --pixel 0 0 --rgb ffc040 -o edit.hvd
+python3 -m hive.data export frame.hvd --format tga --expect "$A" -o restored.tga
+cmp frame.tga restored.tga
+python3 -m hive.data export edit.hvd --format png -o edit.png
+```
+
+In Python, use `DataGraph.from_png(data)` or `DataGraph.from_tga(data)`.
+`b = a.with_pixel(0, 0, "ffc040")` returns a snapshot. Other rows that
+shared the old bytes stay intact. See [the image contract](docs/adr/0047-raster-roundtrip.md).
+
+### Stream arbitrary files
+
+For any file up to 64 GiB, use `hive.archive`. A `.hva` index points
+to 1 MiB HVD1 segments. You can inspect a byte, copy a range or recover
+the entire file. There is no file extension dispatch or media conversion.
+In this example, use a trusted recording larger than 1 MiB and an empty
+output directory. Set `PYTHONPATH` to the installed `hive.zip` first.
+
+```sh
+python3 -m hive.archive pack clip.wav -o clip.hva
+# Use the printed root_sha256 as R for this trusted input.
+python3 -m hive.archive inspect clip.hva --expect-root "$R" --offset 1048576
+python3 -m hive.archive verify clip.hva --expect-root "$R"
+python3 -m hive.archive export clip.hva --expect-root "$R" -o restored.wav
+cmp clip.wav restored.wav
+python3 -m hive.archive export clip.hva --expect-root "$R" --offset 1048574 --length 4 -o four.bin
+```
+
+```python
+from hive.archive import DataArchive, pack
+
+receipt = pack("clip.wav", "original.hva")
+with DataArchive.open("original.hva", expected=receipt["root_sha256"]) as source:
+    marker = source.read(1048574, 4)
+    changed = bytes(byte ^ 1 for byte in marker)
+    update = source.replace("revised.hva", 1048574, changed)
+    with DataArchive.open("revised.hva", expected=update["root_sha256"]) as revised:
+        assert source.diff(revised)["changed"] == [0, 1]
+        assert revised.read(1048574, 4) == changed
+        assert revised.replace("undo.hva", 1048574, marker)["root_sha256"] == source.root_sha256
+```
+
+`inspect` and `diff` compare or describe the index. An offset probe
+checks one segment. `verify` reads everything and returns `content_sha256`,
+the digest of the original file. Obtain `root_sha256` from a trusted
+source before accepting an archive. An index alone cannot vouch for a
+publisher. See the [wire format and limits](docs/adr/0048-binary-archives.md).
+
+Use `python3 -m hive.archive replay original.hva revised.hva --expect-root "$R" --expect-other "$S" --offset 1048576`
+with the two approved roots. The POSIX host stages just the changed segment
+from each revision and checks acceptance, stale-pin refusal and restoration.
+For a single opaque HVD1 graph, use `hive.data replay` with `--offset`.
+In all three languages call `nil::std::hive::hive_data_byte(blob, pin, offset)`
+through `nil.std.hive.data`. The pin covers the HVD1 bytes and the offset
+is local to that graph. Success returns 0 through 255. Failure returns −1.
+
+### Query a sample, pixel or record field
+
+Use `hive.views` with an HVA1 archive. All coordinates are zero based.
+The SDK follows the format headers and reports a logical value together
+with each underlying segment, page and wire location. Read only trusted
+archive roots when using a receipt to make a deployment decision.
+
+```sh
+python3 -m hive.views inspect sound.hva --sample 0 1
+python3 -m hive.views inspect clip.hva --pixel 20 144 81
+python3 -m hive.views frame clip.hva --expect-root "$R" --frame 20 --format png -o still.png
+python3 -m hive.views inspect events.hva --layout tick:u32le,x:i16le,y:i16le --field 7 x
+python3 -m hive.views replace sound.hva --expect-root "$A" --sample 0 1 --value -2048 -o edit.hva
+python3 -m hive.views replay sound.hva edit.hva --expect-root "$A" --expect-other "$B" --sample 0 1
+```
+
+Here `A` and `B` are the approved roots for the original and edited
+sound. `R` identifies the video archive. Use the same selector for
+inspection, replacement and replay. Pixel values are six RGB hex digits.
+WAV samples use the integer values on disk. A record schema is a list
+of unique `name:type` pairs with no implicit padding. Use `u8`, `i8`,
+`bgr24` or an integer width of 16, 24, 32 or 64 with explicit `le` or
+`be` byte order. Use `--start N` to skip a fixed header.
+
+```python
+from hive.archive import DataArchive
+from hive.views import AssetView, pack_video
+
+with DataArchive.open("clip.hva", expected=video_root) as archive:
+    view = AssetView(archive)
+    pixel = view.pixel(20, 144, 81)
+    print(pixel.value, pixel.describe()["locations"])
+    view.frame(20).save("still.hvd")
+    edit = pixel.replace("highlight.hva", "ffc040")
+    with DataArchive.open("highlight.hva", expected=edit["root_sha256"]) as next_archive:
+        print(pixel.replay(AssetView(next_archive).pixel(20, 144, 81))["runs"])
+```
+
+`pack_video(frames, "clip.hva", count=90, fps=12)` streams BGR24
+image graphs directly to an archive. Use this for single-stream,
+uncompressed BGR24 AVI. Replay requires the matched POSIX SDK.
+See [the semantic views decision](docs/adr/0049-semantic-views.md) for the precise limits.
+
+### Watch text, audio and video
+
+Pack files with `python3 -m hive.archive pack input -o source.hva`.
+Views use zero-based coordinates. Keep the archive open and stable.
+Pin the original from a trusted source when accepting a change.
+
+```python
+from hive.archive import DataArchive
+from hive.views import AssetView
+
+with DataArchive.open("caption.hva", expected=original_root) as source:
+    view = AssetView(source)
+    word = view.text(0, 0, 5)
+    next_root = word.replace("edited.hva", "湖")["root_sha256"]
+    with DataArchive.open("edited.hva", expected=next_root) as edited:
+        other = AssetView(edited)
+        print(word.watch(other.text(0, 0)))
+        print(word.replay(other.text(0, 0))["runs"])
+```
+
+Text uses UTF-8 with an optional BOM, or BOM-marked UTF-16 in
+either byte order. Line endings stay intact. Columns count Unicode
+scalars, so an emoji can occupy one column and four UTF-8 bytes.
+Select 1–1024 scalars on one line. A replacement can change length.
+`--value-file` accepts literal UTF-8, including NUL, without trimming.
+Use `--other-count` if the second selection has a different length.
+
+```sh
+python3 -m hive.views inspect caption.hva --text 0 0 --count 5
+python3 -m hive.views replace caption.hva --text 0 0 --count 5 --value '湖' --expect-root "$A" -o edited.hva
+python3 -m hive.views watch caption.hva edited.hva --text 0 0 --count 5 --other-count 1 --expect-root "$A" --expect-other "$B"
+python3 -m hive.views inspect audio.hva --sample 80000 1
+python3 -m hive.views inspect picture.hva --plane 20 Y 144 81
+python3 -m hive.views window picture.hva --frame 20 --audio audio.hva --expect-root "$V" --expect-audio "$S"
+```
+
+Supply the approved original and edited text roots as `A` and `B`.
+A watch reports `changed` and `moved` separately. Compare it with
+`replay` to see the original value, rejection under the old approval,
+the approved change and restoration in a single live VM.
+
+Use `sample` for integer PCM WAV, AIFF and supported AIFF-C. For
+8-bit planar Y4M, `plane(frame, "U", x, y)` uses the U plane's own
+coordinates. On paired tracks starting at zero, pass the video and
+audio roots as `V` and `S`. The `window` command or
+`video.audio_window(frame, audio)` returns a half-open range of audio
+sample frames. At 12 fps and 48 kHz, frame 20 covers [80000, 84000).
+Keep a compressed original and any externally decoded tracks separate.
+
+To check a known write against a recorded probe, use
+`from hive import visit_matches`, then
+`visit_matches(reference, frame, hit, {"5": 170})`. Debugger frame
+and hit numbers start at one. Verify the cursor and output too.
+See [the media watch decision](docs/adr/0050-media-watches.md) for limits.
 
 ## Bytes, markup and structured data
 
@@ -782,6 +999,26 @@ a zero-based compiler offset. `Source.locate(offset)` returns the innermost
 graph instruction, or None for non-graph bytes. The location must refer
 to the same source revision.
 
+### Find graph calls by target
+
+```sh
+python3 -m hive hive/samples/05-points.hvb --calls
+python3 -m hive hive/samples/05-points.hvb main --calls --target delta
+python3 -m hive hive/samples/05-points.hvb main 22 --slice up
+```
+
+The second command finds `delta` at node 22. The third follows its inputs.
+Use `source.calls("main", target="delta")` in Python. Omit the function
+to search the module, including graph tests. The `nil.calls.v1` response
+lists each site's `function`, `call` ID, `op`, `target`, `receiver` ID
+(`null` for direct calls) and `discard` flag. Use the exact target shown
+by a node query, including any module qualifiers. Filtering precedes
+`--skip` and `--limit`. The default page holds 32 sites in wire order.
+
+Both arms of a choice count, even if one never runs. Method names identify
+the requested member. Dynamic dispatch can select different implementations
+at runtime. Tree expressions have no graph ID and are outside this query.
+
 ### Find calls evaluated before a choice
 
 ```sh
@@ -865,7 +1102,7 @@ python3 -m hive light.hvb brighten 2 --origins light.origins.json
 python3 -m hive light.hvb brighten 3 --slice up --origins light.origins.json
 ```
 
-Use the same flag with `--offset`, `--line` or `--eager-calls`. The CLI
+Use the same flag with `--offset`, `--line`, `--calls` or `--eager-calls`. The CLI
 and `OriginMap.load(path, src)` check the exact graph bytes without
 opening any Python paths in the map. The map contains names and relative
 paths. Keep it private if those are sensitive. Saving requires a new file.
@@ -934,8 +1171,9 @@ nilprofile --read run.json --by-target
 nilprofile --read run.json --function polynomial --sort instructions
 ```
 
-The first command executes the program. The others only read the
-capture. They need no source files or running VM. Pass `-I DIR` for imports,
+Capture takes one runnable source entry. Supply dependencies through imports.
+Compiled `.nil` images cannot serve as entries. The other commands only read
+the saved report and need no sources or running VM. Pass `-I DIR` for imports,
 `--timeout 60` for a deadline in seconds per compile or run (default 180),
 and program arguments after `--`. Programs read EOF on standard input.
 Their output is discarded, and other effects such as file writes still
@@ -1056,6 +1294,25 @@ outside graph nodes. Each function receives its own sites' costs. Work
 inside a callee belongs to that callee. A diff orders changed functions
 by absolute delta. Peak bytes cannot be summed across sites.
 
+### Compare an edit saved under a different name
+
+A graph site is identified by its recorded file, function and node ID. When
+you know a file moved, pair it explicitly to keep the edit visible. Use the
+exact names in the captures, including any directories.
+
+```sh
+nilprofile --read after.json --compare before.json --rename shore.hvb coast.hvb
+nilprofile --read after.json --compare before.json --rename shore.hvb coast.hvb --by-function
+```
+
+Python's `compare(before, after, renames={"shore.hvb": "coast.hvb"})`
+and `by_function(after, before=before, renames=...)` accept the same mapping.
+Each old name must occur only in the earlier graph sites and each new name
+only in the later ones. Pair up to 128 files with repeated `--rename`.
+The report records the mapping once in `renames` and uses the new file names
+for changes. It never opens the named sources. Use the function view if the
+edit also regenerated node IDs.
+
 ### Count calls after regenerating a graph
 
 Use `--sort calls` to find hot call sites across languages. Use
@@ -1068,10 +1325,18 @@ such as a print that lowers to a VM call, appear only in site rankings.
 
 ```sh
 nilprofile --read after.json --compare before.json --by-target
+nilprofile --read after.json --compare before.json --by-target --include-unchanged
+python3 -m hive main.hvb --calls --target blend
 ```
 
-In Python, use `hive.profile.call_targets(after, before=before)` or omit
-`before` to rank a single capture. Differences are ordered by magnitude.
+The first command shows changed counts, including local and qualified
+standard library targets. If both runs call the same targets equally often,
+`targets` is empty and `unchanged` counts how many names matched. The second
+command also lists those names, busiest first after all changed rows. The
+third locates every static site spelling `blend`, including unexecuted ones.
+
+In Python, use `hive.profile.call_targets(after, before=before, include_unchanged=True)`
+or omit both keywords to rank a single capture. Differences are ordered by magnitude.
 The target view requires complete captures with resolved graphs. Older
 v1 captures remain readable for the metrics they recorded. Requesting
 call counts on such a capture asks for a new measurement.

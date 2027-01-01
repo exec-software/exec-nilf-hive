@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import InitVar, dataclass, field
 from hashlib import sha256
 import json
@@ -13,11 +14,14 @@ import struct
 import sys
 import tempfile
 
+from . import _raster
+
 _HEADER = struct.Struct("<4sIIII")
 _KINDS = ("bytes", "utf8", "bgr24")
 _PAGE = 4096
 _MAX = 8 * 1024 * 1024
 _DIM = 16384
+_IMAGE_MAX = _MAX + 65536  # Header, scanline filters and compression overhead.
 _WIRE = _MAX + _HEADER.size + 4 * _DIM
 
 
@@ -35,25 +39,38 @@ def _layout(kind, width, height, size):
     return _PAGE, (size + _PAGE - 1) // _PAGE
 
 
-def _read(path, maximum):
+@contextmanager
+def _regular(path, maximum):
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
             raise ValueError("expected a bounded regular file")
-        data = stream.read(maximum + 1)
-        if len(data) != info.st_size:
+        yield stream, info.st_size
+
+
+def _read(path, maximum):
+    with _regular(path, maximum) as (stream, size):
+        data = stream.read(size + 1)
+        if len(data) != size:
             raise ValueError("file size changed while reading")
         return data
 
 
-def _publish(path, data):
+@contextmanager
+def _stage(path):
     path = Path(path)
     with tempfile.TemporaryDirectory(dir=path.parent) as stage:
         ready = Path(stage) / "ready"
-        ready.write_bytes(data)
+        with ready.open("xb") as stream:
+            yield stream
         os.link(ready, path)  # Atomic creation, including when two writers race.
-    return path
+
+
+def _publish(path, data):
+    with _stage(path) as stream:
+        stream.write(data)
+    return Path(path)
 
 
 def _index(value, stop, name):
@@ -123,16 +140,36 @@ class DataGraph:
         if type(data) is not bytes:
             raise TypeError("expected immutable bytes")
         stride, count = _layout(kind, width, height, len(data))
-        table = bytearray(_HEADER.pack(b"HVD1", _KINDS.index(kind) + 1, width, height, len(data)))
+        spans = (data[i * stride:(i + 1) * stride] for i in range(count))
+        return cls._encode(kind, width, height, len(data), spans)
+
+    @classmethod
+    def _encode(cls, kind, width, height, size, spans):
+        table = bytearray(_HEADER.pack(b"HVD1", _KINDS.index(kind) + 1, width, height, size))
         slots = {}
-        for i in range(count):
-            chunk = data[i * stride:(i + 1) * stride]
+        for chunk in spans:
             table.extend(struct.pack("<I", slots.setdefault(chunk, len(slots))))
         return cls(bytes(table) + b"".join(slots))
 
     @classmethod
     def bgr24(cls, width, height, pixels):
         return cls.pack(pixels, kind="bgr24", width=width, height=height)
+
+    @classmethod
+    def _image(cls, data, decode):
+        if type(data) is not bytes or len(data) > _IMAGE_MAX:
+            raise ValueError("expected bounded immutable image bytes")
+        return cls.bgr24(*decode(data, _layout))
+
+    @classmethod
+    def from_png(cls, data):
+        """Read an opaque, noninterlaced RGB8 PNG without ancillary chunks."""
+        return cls._image(data, _raster.decode_png)
+
+    @classmethod
+    def from_tga(cls, data):
+        """Read a top-left, uncompressed 24-bit TGA in Stillwater's layout."""
+        return cls._image(data, _raster.decode_tga)
 
     def __bytes__(self):
         return self._wire
@@ -155,6 +192,22 @@ class DataGraph:
     def raw(self):
         return b"".join(self.span(i) for i in range(len(self._edges)))
 
+    def read(self, offset, length):
+        """Gather just the requested logical bytes, including across shared spans."""
+        _index(offset, self.size + 1, "offset")
+        _index(length, self.size - offset + 1, "length")
+        if offset == 0 and length == self.size:
+            return self.raw()
+        parts = []
+        while length:
+            index, within = divmod(offset, self._stride)
+            pos = self._start + self._edges[index] * self._stride + within
+            take = min(self._stride - within, length)
+            parts.append(self._wire[pos:pos + take])
+            length -= take
+            offset += take
+        return b"".join(parts)
+
     def inspect(self, index, *, limit=16):
         """Describe one edge and its payload's consumers without dumping the asset."""
         _index(limit, 1025, "limit")
@@ -174,6 +227,14 @@ class DataGraph:
         info.update(within=within, wire_byte=info["wire_offset"] + within)
         return info
 
+    def byte(self, offset):
+        """Read one logical byte from a graph of opaque bytes."""
+        if self.kind != "bytes":
+            raise ValueError("expected an opaque byte graph")
+        _index(offset, self.size, "offset")
+        page, within = divmod(offset, self._stride)
+        return self.span(page)[within]
+
     def pixel(self, x, y):
         """Map a displayed pixel to logical bytes and the shared physical payload."""
         if self.kind != "bgr24":
@@ -186,6 +247,15 @@ class DataGraph:
                 "offset": y * self._stride + x * 3, "wire_offset": pos,
                 "rgb": self._wire[pos:pos + 3][::-1].hex()}
 
+    def with_pixel(self, x, y, rgb):
+        """Return a new snapshot with one displayed pixel set to six RGB hex digits."""
+        self.pixel(x, y)  # Validate the kind and both coordinates before indexing.
+        if type(rgb) is not str or len(rgb) != 6 or any(c not in "0123456789abcdefABCDEF" for c in rgb):
+            raise ValueError("expected six hexadecimal RGB digits")
+        row = bytearray(self.span(y))
+        row[3 * x:3 * x + 3] = bytes.fromhex(rgb)[::-1]
+        return self.replace(y, bytes(row))
+
     def replace(self, index, data):
         """Copy on write. Other spans sharing the old payload retain their bytes."""
         original = self.span(index)
@@ -193,10 +263,9 @@ class DataGraph:
             raise ValueError("replacement must contain exactly one span of the same length")
         if data == original:
             return self
-        raw = bytearray(self.raw())
-        offset = index * self._stride
-        raw[offset:offset + len(data)] = data
-        return self.pack(bytes(raw), kind=self.kind, width=self.width, height=self.height)
+        # Re-intern in logical order without expanding the entire original raster.
+        spans = (data if i == index else self.span(i) for i in range(len(self._edges)))
+        return self._encode(self.kind, self.width, self.height, self.size, spans)
 
     def diff(self, other, *, limit=16):
         _index(limit, 1025, "limit")
@@ -210,6 +279,12 @@ class DataGraph:
                     changed.append(i)
                 total += 1
         return {"total": total, "changed": changed, "truncated": total > limit}
+
+    def tga(self):
+        """Rebuild the complete Stillwater image, including its 18-byte header."""
+        if self.kind != "bgr24":
+            raise ValueError("TGA export requires a BGR24 graph")
+        return _raster.tga_header(self.width, self.height) + self.raw()
 
     def png(self):
         """Encode an opaque 8-bit RGB PNG, one unfiltered scanline at a time."""
@@ -235,18 +310,28 @@ class DataGraph:
 
 
 def replay(first, second, x, y):
+    """Compare one displayed pixel from two pinned image graphs."""
+    return _probe(first, second, "pixel", (x, y), first.pixel(x, y), second.pixel(x, y))
+
+
+def replay_byte(first, second, offset):
+    """Compare one byte from two pinned HVD1 graphs, including zero and 255."""
+    return _probe(first, second, "byte", (offset,), first.byte(offset), second.byte(offset))
+
+
+def _probe(first, second, field, coordinates, a, b):
     """Run a pinned reader in one locked VM, including a stale pin and restore."""
     from . import Graph, LiveBuffer, link
 
     if first.sha256 == second.sha256:
         raise ValueError("replay needs two distinct revisions")
-    a, b = first.pixel(x, y), second.pixel(x, y)
     g = Graph()
     path = g.call("nil::std::system::arg", 0)
     pin = g.call("nil::std::system::arg", 1)
     read = g.call("nil::std::io::read_regular_bytes", path, g(_WIRE).cast("i64"))
+    reader = "nil::std::hive::hive_data_" + field
     value = g.choose(read.method("is_ok"),
-                     lambda: g.call("nil::std::hive::hive_data_pixel", read.method("unwrap"), pin, x, y),
+                     lambda: g.call(reader, read.method("unwrap"), pin, *coordinates),
                      lambda: -1)
     g.print(value)
     g.ret(0)
@@ -256,36 +341,39 @@ def replay(first, second, x, y):
     runs = []
     with LiveBuffer("probe.hvb", files, integer_limits={}, stdout_limit=32,
                     args=["a.hvd", first.sha256]) as live:
-        for name, graph, pin, pixel in (("a.hvd", first, first.sha256, a),
+        for name, graph, pin, sample in (("a.hvd", first, first.sha256, a),
                                         ("b.hvd", second, first.sha256, None),
                                         ("b.hvd", second, second.sha256, b),
                                         ("a.hvd", first, first.sha256, a)):
             event = live.vm.rerun(args=[name, pin]) if runs else live.wait()
-            expected = -1 if pixel is None else int(pixel["rgb"], 16)
+            expected = -1 if sample is None else sample
+            if sample is not None and field == "pixel":
+                expected = int(sample["rgb"], 16)
             if (event["stdout"] != f"{expected}\n".encode() or event.get("exitCode") != 0
                     or (event["generation"], event["run"]) != (1, len(runs) + 1)
                     or (runs and event["pid"] != runs[0]["pid"])):
                 raise RuntimeError("pinned guest probe disagreed with the host or changed generation")
             runs.append({"pid": event["pid"], "generation": event["generation"], "run": event["run"],
-                         "graph": graph.sha256, "expected": pin, "accepted": pixel is not None,
-                         "pixel": pixel})
+                         "graph": graph.sha256, "expected": pin, "accepted": sample is not None,
+                         field: sample})
     return {"probe": {"function": "main", "node": value.id, "sha256": sha256(program).hexdigest()},
             "runs": runs}
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog="For large binary files use python3 -m hive.archive.")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("pack", "inspect", "diff", "replace", "export", "replay"):
+    for name in ("pack", "inspect", "diff", "replace", "set-pixel", "export", "replay"):
         cmd = commands.add_parser(name)
         cmd.add_argument("source", type=Path)
         if name == "pack":
-            cmd.add_argument("--kind", choices=_KINDS, default="bytes")
+            cmd.add_argument("--kind", choices=_KINDS + ("png", "tga"), default="bytes")
             cmd.add_argument("--width", type=int, default=0)
             cmd.add_argument("--height", type=int, default=0)
         else:
-            cmd.add_argument("--expect", required=name in ("replace", "replay"), help="trusted input SHA-256")
-        if name in ("pack", "export", "replace"):
+            cmd.add_argument("--expect", required=name in ("replace", "set-pixel", "replay"), help="trusted input SHA-256")
+        if name in ("pack", "export", "replace", "set-pixel"):
             cmd.add_argument("-o", "--output", required=True, type=Path, help="new file")
         if name in ("inspect", "diff"):
             cmd.add_argument("--limit", type=int, default=16)
@@ -297,19 +385,30 @@ def main(argv=None):
         if name in ("diff", "replay"):
             cmd.add_argument("other", type=Path)
             cmd.add_argument("--expect-other", required=name == "replay", help="trusted second SHA-256")
-        if name == "replay":
+        if name == "set-pixel":
+            cmd.add_argument("--rgb", required=True, help="six hexadecimal digits in RGB order")
             cmd.add_argument("--pixel", type=int, nargs=2, required=True, metavar=("X", "Y"))
+        if name == "replay":
+            probe = cmd.add_mutually_exclusive_group(required=True)
+            probe.add_argument("--pixel", type=int, nargs=2, metavar=("X", "Y"))
+            probe.add_argument("--offset", type=int, help="byte offset in an opaque graph")
         if name == "replace":
             cmd.add_argument("--span", type=int, required=True)
             cmd.add_argument("--from-file", type=Path, required=True)
         if name == "export":
             cmd.add_argument("--span", type=int, help="export one raw span")
-            cmd.add_argument("--format", choices=("raw", "png", "txt"), required=True)
+            cmd.add_argument("--format", choices=("raw", "png", "tga", "txt"), required=True)
     args = parser.parse_args(argv)
     try:
         if args.action == "pack":
-            graph = DataGraph.pack(_read(args.source, _MAX), kind=args.kind,
-                                   width=args.width, height=args.height)
+            if args.kind in ("png", "tga"):
+                if args.width or args.height:
+                    raise ValueError("encoded images already specify their dimensions")
+                decode = DataGraph.from_png if args.kind == "png" else DataGraph.from_tga
+                graph = decode(_read(args.source, _IMAGE_MAX))
+            else:
+                graph = DataGraph.pack(_read(args.source, _MAX), kind=args.kind,
+                                       width=args.width, height=args.height)
         else:
             graph = DataGraph.load(args.source, expected=args.expect)
         result = graph.summary()
@@ -323,7 +422,8 @@ def main(argv=None):
                 result["pixel"] = graph.pixel(*args.pixel)
         elif args.action == "replay":
             other = DataGraph.load(args.other, expected=args.expect_other)
-            result = replay(graph, other, *args.pixel)
+            result = (replay_byte(graph, other, args.offset) if args.offset is not None
+                      else replay(graph, other, *args.pixel))
         elif args.action == "diff":
             other = DataGraph.load(args.other, expected=args.expect_other)
             result.update(other=other.sha256, diff=graph.diff(other, limit=args.limit))
@@ -335,10 +435,13 @@ def main(argv=None):
                     raise ValueError("span export requires raw format")
                 raw = graph.span(args.span)
             else:
-                raw = graph.png() if args.format == "png" else graph.raw()
+                raw = {"png": graph.png, "tga": graph.tga}.get(args.format, graph.raw)()
             result["saved"] = str(_publish(args.output, raw))
         else:
-            if args.action == "replace":
+            if args.action == "set-pixel":
+                graph = graph.with_pixel(*args.pixel, args.rgb)
+                result = dict(graph.summary(), previous=args.expect, pixel=graph.pixel(*args.pixel))
+            elif args.action == "replace":
                 replacement = _read(args.from_file, len(graph.span(args.span)))
                 graph = graph.replace(args.span, replacement)
                 result = dict(graph.summary(), previous=args.expect)

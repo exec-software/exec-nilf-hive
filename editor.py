@@ -48,6 +48,9 @@ class Binary:
     right: int
 
 
+_CALL_OPS = frozenset(("g_call", "g_invoke", "g_method", "g_do_method", "g_apply"))
+
+
 def _replacement(span, value):
     key = span["id"]
     op = span["name"]
@@ -311,6 +314,33 @@ class Source:
         return tuple(n["id"] for n in self.nodes(function)
                      if key in n["inputs"] or n.get("effect") == key)
 
+    def calls(self, function=None, *, target=None, limit=32, skip=0):
+        """Page through named graph calls in wire order, including unexecuted arms.
+
+        Match the exact target shown by node(). A receiver ID identifies a
+        method call without guessing its runtime implementation.
+        """
+        if type(limit) is not int or limit < 0 or type(skip) is not int or skip < 0:
+            raise ValueError("call limit and skip must be nonnegative integers")
+        if target is not None and (not isinstance(target, str) or not target):
+            raise ValueError("call target must be a nonempty string")
+        rows, total = [], 0
+        for name in (self._functions if function is None else (function,)):
+            for key, n in self._graph(name).items():
+                if n["name"] not in _CALL_OPS:
+                    continue
+                include = total >= skip and len(rows) < limit
+                if target is not None or include:
+                    details = self._call_details(n)
+                    if target is not None and details["target"] != target:
+                        continue
+                    if include:
+                        rows.append({"function": name, "call": key, "op": n["name"][2:],
+                                     **details})
+                total += 1
+        return {"schema": "nil.calls.v1", "total": total,
+                "truncated": skip + len(rows) < total, "calls": rows}
+
     def eager_calls(self, function=None, *, limit=32, skip=0):
         """Find calls whose results feed just one arm of an eager select.
 
@@ -373,9 +403,27 @@ class Source:
         """One node as a slice row: the ID, the operation, then its detail."""
         return [n["id"], n["name"][2:], *self._details(n).values()]
 
+    def _call_details(self, n):
+        """Decode the call header once, without reading type or argument payloads."""
+        op = n["name"]
+        _, cursor = _uint(self._data, n["offset"] + 1)  # ID
+        _, cursor = _uint(self._data, cursor)  # Previous effect
+        method = op in ("g_method", "g_do_method")
+        discard = op in ("g_invoke", "g_do_method")
+        if op == "g_apply":
+            flags = self._data[cursor]
+            cursor += 1
+            method, discard = bool(flags & 2), bool(flags & 1)
+        receiver = None
+        if method:
+            receiver, cursor = _uint(self._data, cursor)
+        return {"target": _name(self._data, cursor), "receiver": receiver, "discard": discard}
+
     def _details(self, n):
         """Operation-specific metadata shared by single-node and slice queries."""
         op = n["name"]
+        if op in _CALL_OPS:
+            return {"target": self._call_details(n)["target"]}
         info = {}
         data = self._data
         _, cursor = _uint(data, n["offset"] + 1)
@@ -392,16 +440,10 @@ class Source:
             info["bytes"], _ = _uint(data, cursor)
         elif op in ("g_binary", "g_unary"):
             info["operator"] = _OPERATOR_NAMES.get(data[cursor], data[cursor])
-        elif op in ("g_method", "g_do_method", "g_field", "g_set_field", "g_cast"):
+        elif op in ("g_field", "g_set_field", "g_cast"):
             _, cursor = _uint(data, cursor)
             info["target"] = _name(data, cursor)
-        elif op in ("g_call", "g_invoke", "g_alloc", "g_get_global", "g_set_global"):
-            info["target"] = _name(data, cursor)
-        elif op == "g_apply":
-            flags = data[cursor]
-            cursor += 1
-            if flags & 2:  # Receiver precedes the method name.
-                _, cursor = _uint(data, cursor)
+        elif op in ("g_alloc", "g_get_global", "g_set_global"):
             info["target"] = _name(data, cursor)
         elif op in ("g_struct", "g_asm", "g_owned", "g_typed_array"):
             info["target"] = _string(data, cursor)
