@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from inspect import isasyncgenfunction, iscoroutine, iscoroutinefunction, isgeneratorfunction
@@ -176,7 +177,19 @@ class _Span:
                 raise TypeError("span body must return None. Use ret() for a NIL return")
 
 
-class Graph:
+class _CallTarget:
+    """A declaration with a name that can be read without tracing its body."""
+
+    @staticmethod
+    def _symbol(name):
+        # Keep calls in sync with the header even if the author reuses a buffer.
+        return bytes(name) if isinstance(name, (bytearray, memoryview)) else name
+
+
+_MISSING = object()
+
+
+class Graph(_CallTarget):
     """One function. Arguments are names (default i32) or (name, type[, 'ref'])."""
 
     def __init__(self, name="main", args=(), result="i32", *, public=False, proofs=(), generics=(),
@@ -187,7 +200,8 @@ class Graph:
         self._loop_literals = None
         trace = _ACTIVE.get() if __package__ else None
         self._locations = (trace._marker, {}) if trace and trace._marker is not None else None
-        self._header = (b"\xf4" if public else b"") + field(name)
+        self._name = self._symbol(name)
+        self._header = (b"\xf4" if public else b"") + field(self._name)
         for param in generics:
             label, *bounds = (param,) if isinstance(param, str) else param
             self._header += node(OP["generic_param"], field(label), *map(field, bounds))
@@ -214,6 +228,11 @@ class Graph:
             self.args.append(self._value(self._reserve(), bool(mode)))
         self.result = result
         self._proofs = tuple(proofs)
+
+    @property
+    def name(self):
+        """The name encoded in this function's declaration."""
+        return self._name
 
     def _reserve(self):
         if self._done:
@@ -247,34 +266,42 @@ class Graph:
         if value:
             return self._value(key, cell)
 
-    def _use(self, item, cell=False):
+    def _prepare(self, item, cell=False):
+        """Resolve a handle or encode a literal without reserving an ID."""
         if not isinstance(item, Value):
             if cell:
                 raise TypeError("expected a cell")
-            if (not self._done and type(item) in (bool, int)
-                    and (self._literals is not None or self._loop_literals is not None)):
-                key = literal(item)
-                index = self._literals.get(key) if self._literals is not None else None
-                if index in self._active:
-                    return uint(index)
-                if self._loop_literals is not None:
-                    # The prefix belongs to the outermost opted-in loop.
-                    # Its IDs are private to this cache, never graph handles.
-                    records, pool = self._loop_literals
-                    if key not in pool:
-                        pool[key] = self._record(records, *key)
-                    index = pool[key]
-                else:
-                    # Closed regions cannot supply an operand to a sibling.
-                    index = self._emit(*key).id
-                    self._literals[key] = index
-                return uint(index)
-            item = self(item)
+            return literal(item), type(item) in (bool, int)
         if item.graph is not self or item.id not in self._active:
             raise ValueError("value is outside the current function or region")
         if cell is not None and item.cell != cell:
             raise TypeError("expected a cell" if cell else "read the cell before using its value")
         return uint(item.id)
+
+    def _bind(self, operand):
+        if isinstance(operand, bytes):
+            return operand  # A checked, already-bound graph ID.
+        key, shareable = operand
+        if (not self._done and shareable
+                and (self._literals is not None or self._loop_literals is not None)):
+            index = self._literals.get(key) if self._literals is not None else None
+            if index in self._active:
+                return uint(index)
+            if self._loop_literals is not None:
+                # The prefix belongs to the outermost opted-in loop.
+                # Its IDs are private to this cache, never graph handles.
+                records, pool = self._loop_literals
+                if key not in pool:
+                    pool[key] = self._record(records, *key)
+                return uint(pool[key])
+            # Closed regions cannot supply an operand to a sibling.
+            index = self._emit(*key).id
+            self._literals[key] = index
+            return uint(index)
+        return uint(self._emit(*key).id)
+
+    def _use(self, item, cell=False):
+        return self._bind(self._prepare(item, cell))
 
     def __call__(self, scalar):
         """Create a fresh literal ID, even when implicit operands are shared."""
@@ -292,7 +319,7 @@ class Graph:
             raise ValueError(
                 f"graph {'&&' if op == 28 else '||'} cannot short-circuit because both "
                 f"operands are already-evaluated bindings; use {helper}(a, lambda: b) "
-                "to guard evaluation or select(test, yes, no) for a strict boolean")
+                f"to guard evaluation or {helper}_values(a, b) for a strict boolean")
         return self._emit("g_binary", bytes([op]), self._use(left), self._use(right))
 
     def unary(self, op, value):
@@ -306,13 +333,33 @@ class Graph:
                             "Use choose(test, yes_fn, no_fn) for lazy arms")
         return self._emit("g_select", self._use(test), self._use(yes), self._use(no))
 
+    def _target(self, name):
+        if self._done:
+            raise ValueError(f"instruction after {self._done}. Emit the call in the caller "
+                             "with caller.call(callee, ...) or current().call(callee, ...)")
+        if isinstance(name, _CallTarget):
+            name = name.name
+        if not isinstance(name, (str, bytes, bytearray, memoryview)):
+            raise TypeError("call target must be a name, Graph or @fn declaration. "
+                            "Pass the declaration itself to caller.call(callee, ...)")
+        if not name:
+            raise ValueError("empty graph call target")
+        return field(name)
+
     def _call(self, op, name, args, receiver=None):
-        target = b"" if receiver is None else self._use(receiver)
-        return self._emit(op, target, field(name), uint(len(args)),
-                          *(self._use(a, None) for a in args), effect=True,
+        symbol = self._target(name)
+        if len(args) > 4096:
+            raise ValueError("too many graph call arguments")
+        # Validate the complete call before binding the receiver or any literals.
+        receiver_id = self._prepare(receiver) if receiver is not None else None
+        operands = [self._prepare(a, None) for a in args]
+        target = b"" if receiver_id is None else self._bind(receiver_id)
+        return self._emit(op, target, symbol, uint(len(args)),
+                          *map(self._bind, operands), effect=True,
                           value=op in ("g_call", "g_method"))
 
     def call(self, name, /, *args, **named):
+        """Emit a call here by name, Graph or @fn. Include the declaration in its unit."""
         if named:
             return self.apply(name, *args, named=named)
         return self._call("g_call", name, args)
@@ -323,27 +370,41 @@ class Graph:
         else:
             self._call("g_invoke", name, args)
 
-    def apply(self, name, *args, types=(), named=None, receiver=None, discard=False):
-        """Typed call. Positional values after named parameters form a variadic tail."""
-        named = named or {}
-        labels = bool(named)
+    def apply(self, name, *positional, args=_MISSING, types=(), named=None, receiver=None, discard=False):
+        """Typed call with optional receiver. Use positional operands or args=(...).
+
+        Named parameters precede the positional variadic tail on the wire.
+        """
+        symbol = self._target(name)
+        if args is not _MISSING:
+            if positional or not isinstance(args, (tuple, list)):
+                raise TypeError("apply expects positional arguments or args= as a list or tuple, never both")
+            positional = args
+        if named is None:
+            named = {}
+        if not isinstance(named, Mapping):
+            raise TypeError("apply named= requires a mapping of parameter names to arguments")
         if isinstance(types, str):
             types = (types,)
-        flags = int(bool(discard)) | (2 if receiver is not None else 0) | (4 if labels else 0)
-        if len(types) > 4096 or len(named) + len(args) > 4096:
+        count = len(named) + len(positional)
+        if len(types) > 4096 or count > 4096:
             raise ValueError("too many graph call arguments")
-        parts = [bytes([flags])]
-        if receiver is not None:
-            parts.append(self._use(receiver))
-        parts.extend((field(name), uint(len(types)), *map(field, types), uint(len(named) + len(args))))
+        flags = int(bool(discard)) | (2 if receiver is not None else 0) | (4 if named else 0)
+        receiver_id = self._prepare(receiver) if receiver is not None else None
+        header = (symbol, uint(len(types)), *map(field, types), uint(count))
+        operands = []
         for label, value in named.items():
             if not label:
                 raise ValueError("empty argument name")
-            parts.extend((field(label), self._use(value, None)))
-        for value in args:
-            if labels:
-                parts.append(field(""))
-            parts.append(self._use(value, None))
+            operands.append((field(label), self._prepare(value, None)))
+        empty = field("") if named else b""
+        operands.extend((empty, self._prepare(value, None)) for value in positional)
+        parts = [bytes([flags])]
+        if receiver_id is not None:
+            parts.append(self._bind(receiver_id))
+        parts.extend(header)
+        for label, operand in operands:
+            parts.extend((label, self._bind(operand)))
         return self._emit("g_apply", *parts, effect=True, value=not discard)
 
     def _aggregate(self, op, values):
@@ -539,10 +600,39 @@ class Graph:
         """Evaluate left to right until true. Terms after the first are builders."""
         return self._short_circuit(first, rest, True)
 
+    def all_of_values(self, *values):
+        """Combine already evaluated booleans. Use all_of to guard later work."""
+        return self._strict_conditions(values, False)
+
+    def any_of_values(self, *values):
+        """Combine already evaluated booleans. Use any_of to guard later work."""
+        return self._strict_conditions(values, True)
+
+    def _strict_conditions(self, values, stop):
+        lazy = "any_of" if stop else "all_of"
+        if len(values) < 2:
+            raise TypeError(f"{lazy}_values requires at least two conditions")
+        # Validate every handle before allocating an implicit literal or ID.
+        operands = []
+        for index, value in enumerate(values, 1):
+            if not isinstance(value, Value) and type(value) is not bool:
+                hint = f". Use {lazy} for callbacks" if callable(value) else ""
+                raise TypeError(f"{lazy}_values condition {index} must be a graph value or bool{hint}")
+            operands.append(self._prepare(value))
+        # The decisive arm already has the right value. Refer to its ID a
+        # second time instead of materializing a constant or repeating work.
+        bound = map(self._bind, operands)
+        left = next(bound)
+        for right in bound:
+            result = self._emit("g_select", left, left if stop else right, right if stop else left)
+            left = uint(result.id)
+        return result
+
     def _short_circuit(self, first, rest, stop):
         name = "any_of" if stop else "all_of"
         if not rest or not all(callable(term) for term in rest):
-            raise TypeError(f"{name} requires a condition and one or more zero-argument builders")
+            raise TypeError(f"{name} requires a condition and one or more zero-argument builders. "
+                            f"Use {name}_values for already evaluated conditions")
 
         # A balanced tree keeps region depth logarithmic. Only enter the
         # right subtree when the left subtree has not settled the result.
