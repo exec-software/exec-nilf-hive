@@ -324,6 +324,19 @@ def _select(view, args, *, other=False):
     return view.pixel(*args.pixel)
 
 
+def _selectors(cmd):
+    query = cmd.add_mutually_exclusive_group(required=True)
+    query.add_argument("--text", type=int, nargs=2, metavar=("LINE", "COLUMN"))
+    query.add_argument("--plane", nargs=4, metavar=("FRAME", "PLANE", "X", "Y"))
+    cmd.add_argument("--count", type=int, help="number of Unicode scalars, default 1")
+    query.add_argument("--pixel", type=int, nargs=3, metavar=("FRAME", "X", "Y"))
+    query.add_argument("--sample", type=int, nargs=2, metavar=("FRAME", "CHANNEL"))
+    query.add_argument("--field", nargs=2, metavar=("RECORD", "NAME"))
+    cmd.add_argument("--layout", help="packed fields, e.g. tick:u32le,x:i16le,y:i16le")
+    cmd.add_argument("--start", type=int, default=0, help="bytes before the first record")
+    return query
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -342,15 +355,7 @@ def main(argv=None):
             cmd.add_argument("--frame", type=int, required=True)
             cmd.add_argument("--format", choices=("hvd", "png", "tga"), required=True)
             continue
-        query = cmd.add_mutually_exclusive_group(required=True)
-        query.add_argument("--text", type=int, nargs=2, metavar=("LINE", "COLUMN"))
-        query.add_argument("--plane", nargs=4, metavar=("FRAME", "PLANE", "X", "Y"))
-        cmd.add_argument("--count", type=int, help="number of Unicode scalars, default 1")
-        query.add_argument("--pixel", type=int, nargs=3, metavar=("FRAME", "X", "Y"))
-        query.add_argument("--sample", type=int, nargs=2, metavar=("FRAME", "CHANNEL"))
-        query.add_argument("--field", nargs=2, metavar=("RECORD", "NAME"))
-        cmd.add_argument("--layout", help="packed fields, e.g. tick:u32le,x:i16le,y:i16le")
-        cmd.add_argument("--start", type=int, default=0, help="bytes before the first record")
+        _selectors(cmd)
         if action == "replace":
             replacement = cmd.add_mutually_exclusive_group(required=True)
             replacement.add_argument("--value", help="text, decimal integer or six RGB hex digits")

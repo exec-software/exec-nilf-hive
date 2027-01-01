@@ -1,9 +1,11 @@
-"""Fingerprint a complete visit stream, then retain only differences on replay."""
+"""Fingerprint and index complete visit streams. Replay retains only differences by default."""
 from __future__ import annotations
 
 import base64
+from dataclasses import InitVar, dataclass, field
 import hashlib
 import re
+from types import MappingProxyType
 
 from . import _rerun, arithmetic, returns
 from .session import MAX_RETURN_DEPTH
@@ -63,6 +65,12 @@ def _row_size(row):
 
 def validate_visits(report):
     """Require complete, portable columns before starting or advancing a guest."""
+    _validate_visits(report)
+
+
+def _validate_visits(report, rows=None):
+    # An index takes ownership of checked immutable columns during this pass.
+    # Comparisons and one-shot checks can still discard each column in turn.
     if (not isinstance(report, dict) or report.get("schema") not in VISIT_SCHEMAS
             or type(report.get("generation")) is not int or report["generation"] < 1
             or not isinstance(report.get("target"), dict) or not isinstance(report.get("frames"), list)
@@ -124,6 +132,7 @@ def validate_visits(report):
                 or not isinstance(row["columns"], dict) or len(row["columns"]) > 128
                 or not isinstance(row["state"], dict) or not all(map(_fingerprint, row["state"].values()))):
             raise ValueError(f"Invalid visit frame {index + 1}")
+        codes = None
         if explained:
             codes = decode_callers(row, codebook, used_callers)
             if completed:
@@ -136,12 +145,18 @@ def validate_visits(report):
                 _rerun.inspect(0, 0, names)
         elif row["state"].keys() != names:
             raise ValueError("Checkpoint selection changed between frames")
+        columns = {}
         for name, encoded in row["columns"].items():
             if (not isinstance(name, str) or not name or len(name.encode()) > 128
                     or (probe is not None and not re.fullmatch("[1-9][0-9]*", name))):
                 raise ValueError("Invalid visit column name")
-            if _decode(encoded, row["probe_count"]) == _ABSENT * row["probe_count"]:
+            raw = _decode(encoded, row["probe_count"])
+            if raw == _ABSENT * row["probe_count"]:
                 raise ValueError("Empty visit column")
+            if rows is not None:
+                columns[name] = raw
+        if rows is not None:
+            rows.append((row["probe_count"], codes, MappingProxyType(columns)))
         size += _row_size(row) + bool(index)
         if size > MAX_REPORT_BYTES:
             raise ValueError("Visit reference exceeds 64 MiB")
@@ -160,22 +175,92 @@ def visit_matches(reference, frame, hit, values):
     equal recorded values, not proof that a particular store took place.
     """
     validate_visits(reference)
-    if type(frame) is not int or not 1 <= frame <= len(reference["frames"]):
+    row = _frame_at(reference["frames"], frame)
+    return _matches(row["probe_count"], hit, values, row["columns"], encoded=True)
+
+
+def _frame_at(frames, frame):
+    if type(frame) is not int or not 1 <= frame <= len(frames):
         raise ValueError("Visit frame out of range")
-    row = reference["frames"][frame - 1]
-    if type(hit) is not int or not 1 <= hit <= row["probe_count"]:
+    return frames[frame - 1]
+
+
+def _ordinal(count, hit):
+    if type(hit) is not int or not 1 <= hit <= count:
         raise ValueError("Visit hit out of range")
+    return hit - 1
+
+
+def _matches(count, hit, values, columns, *, encoded=False):
+    offset = _ordinal(count, hit) * _WIDTH
     if (not isinstance(values, dict) or not 1 <= len(values) <= 128
             or any(not isinstance(k, str) or not 1 <= len(k.encode()) <= 128 for k in values)):
         raise ValueError("Expected 1..128 named visit values")
-    offset = (hit - 1) * _WIDTH
     for key, value in values.items():
-        if key not in row["columns"]:
+        if key not in columns:
             return False
-        column = _decode(row["columns"][key], row["probe_count"])
+        column = _decode(columns[key], count) if encoded else columns[key]
         if column[offset:offset + _WIDTH] != _digest(value):
             return False
     return True
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class VisitIndex:
+    """Immutable, validated fingerprint columns for repeated one-based visit lookups."""
+
+    reference: InitVar[dict]
+    _rows: tuple = field(init=False)
+    _meta: MappingProxyType = field(init=False)
+    _target: MappingProxyType = field(init=False)
+    _sites: tuple = field(init=False)
+    _paths: tuple = field(init=False)
+
+    def __post_init__(self, reference):
+        rows = []
+        _validate_visits(reference, rows)
+        meta = dict(generation=reference["generation"], graph=reference.get("graph"))
+        if "topology" in reference:
+            meta["topology"] = reference["topology"]
+        sites = tuple(MappingProxyType(dict(entry["site"])) for entry in reference.get("caller_table", ()))
+        paths = tuple(map(tuple, reference.get("caller_paths", ())))
+        object.__setattr__(self, "_rows", tuple(rows))
+        object.__setattr__(self, "_meta", MappingProxyType(meta))
+        object.__setattr__(self, "_target", MappingProxyType(dict(reference["target"])))
+        object.__setattr__(self, "_sites", sites)
+        object.__setattr__(self, "_paths", paths)
+
+    def site(self, frame, hit):
+        """Return fresh site dictionaries with observed callers nearest first."""
+        count, codes, _ = _frame_at(self._rows, frame)
+        pos = _ordinal(count, hit) * 2
+        code = int.from_bytes(codes[pos:pos + 2], "big") if codes else 0
+        path = (self._paths[code - 1] if self._paths else (code,)) if code else ()
+        return dict(self._meta, target=dict(self._target), frame=frame, hit=hit,
+                    callers=[dict(self._sites[i - 1]) for i in path])
+
+    def matches(self, frame, hit, values):
+        """Check a nonempty mapping of column names to observed values."""
+        count, _, columns = _frame_at(self._rows, frame)
+        return _matches(count, hit, values, columns)
+
+    def resolve(self, frame, name, candidates):
+        """Match at most 65,536 integer cursor candidates against a frame in visit order.
+
+        An unavailable input or value outside the supplied set yields None.
+        """
+        count, _, columns = _frame_at(self._rows, frame)
+        if not isinstance(name, str) or not 1 <= len(name.encode()) <= 128:
+            raise ValueError("Expected a visit column name")
+        known = {}
+        for i, value in enumerate(candidates):
+            if i >= _rerun.MAX_PROBE_STREAM or type(value) is not int:
+                raise ValueError("Expected at most 65536 integer visit candidates")
+            known[_digest(value)] = value
+        column = columns.get(name)
+        if column is None:
+            return [None] * count
+        return [known.get(column[pos:pos + _WIDTH]) for pos in range(0, len(column), _WIDTH)]
 
 
 class _Differences:
@@ -256,25 +341,29 @@ def capture_visits(vm, checkpoint=None, *, source, line=None, probe=None, frames
     return _run(vm, checkpoint, target, frames, timeout)
 
 
-def compare_visits(vm, reference, checkpoint=None, *, max_differences=8, details=False, timeout=30):
+def compare_visits(vm, reference, checkpoint=None, *, max_differences=8, details=False, retain=False, timeout=30):
     """Replay a reference by frame and ordinal. Count all changes and keep a bounded prefix.
 
     The result has a matched flag. With details=True only changed current inputs
     are included. Removed hits and missing fields have no current preview.
+    Set retain=True to include a new fingerprint reference from this same run.
+    As with capture_visits, at least one visit is required for a reference.
     """
     if type(max_differences) is not int or not 0 <= max_differences <= MAX_DIFFERENCES:
         raise ValueError(f"max_differences must be an integer from 0 to {MAX_DIFFERENCES}")
     if type(details) is not bool:
         raise ValueError("details must be a boolean")
+    if type(retain) is not bool:
+        raise ValueError("retain must be a boolean")
     validate_visits(reference)
     names = set(checkpoint.names) if checkpoint is not None else set()
     if reference["frames"][0]["state"].keys() != names:
         raise ValueError("Use the same checkpoint selection as the visit reference")
     return _run(vm, checkpoint, reference["target"], len(reference["frames"]), timeout,
-                reference, _Differences(max_differences, details))
+                reference, _Differences(max_differences, details), retain=retain)
 
 
-def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
+def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None, *, retain=False):
     location = _trace_setup(vm, target, frames, timeout)
     if not vm.probe_stream:
         raise ValueError("Enable probe_stream=True to compare all visits")
@@ -291,14 +380,21 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             raise ValueError("Use the same probe_returns setting as the visit reference")
         if vm.return_depth != reference.get("return_depth", 1):
             raise ValueError("Use the same return_depth as the visit reference")
-    callers = (Callers(reference, vm.caller_depth, calculations=vm.probe_arithmetic, completed=vm.probe_returns)
-               if vm.probe_caller else None)
+    save = reference is None or retain
+    # Caller dictionaries and calculation IDs are local to each revision.
+    # Feed both consumers the same event before the VM advances.
+    def caller_stream(baseline):
+        if vm.probe_caller:
+            return Callers(baseline, vm.caller_depth, calculations=vm.probe_arithmetic, completed=vm.probe_returns)
+
+    replay = caller_stream(reference) if reference is not None else None
+    callers = caller_stream(None) if save else None
     recording = callers.recording if callers else None
     path = str(location["source"])
     key = _trace_key(target)
     field = "locals" if "line" in target else "values"
     start, generation = vm.run, vm.generation
-    report = dict(schema=CALLER_SCHEMA if callers else VISIT_SCHEMA, generation=generation, target=target, frames=[])
+    report = dict(schema=CALLER_SCHEMA if callers else VISIT_SCHEMA, generation=generation, target=dict(target), frames=[])
     if vm.caller_depth > 1:
         schema = ARITHMETIC_SCHEMA if vm.probe_arithmetic else PATH_SCHEMA
         report.update(schema=RETURN_SCHEMA if vm.probe_returns else schema, caller_depth=vm.caller_depth)
@@ -319,7 +415,7 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             graph = _digest(_trace_shape(event, target, key)).hex()
             if "graph" not in report:
                 report["graph"] = graph
-                if callers is not None:
+                if vm.probe_caller:
                     report["topology"] = topology(event)
                     remaining -= len(',"topology":""') + len(report["topology"])
                 remaining -= len(',"graph":""') + len(graph)
@@ -330,25 +426,31 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
         hit, values = event["hit"], event[field]
         if callers is not None:
             callers.observe(event, remaining)
-        if reference is None:
+        if save:
             available = remaining - (callers.size if callers else 0)
             if recording:
                 available -= recording.pending() + len(callers.table) * 3
             _append(columns, hit, values, available)
-        elif hit > expected["probe_count"]:
+        if expected is None:
+            return
+        if replay is not None:
+            replay.observe(event, remaining)
+        if hit > expected["probe_count"]:
             diff.add(index, "added", hit, values.keys(), values)
         else:
-            diff.compare(index, hit, field, values, columns, callers=callers, event=event)
+            diff.compare(index, hit, field, values, baseline, callers=replay, event=event)
 
     for index in range(1, frames + 1):
         columns = {}
         expected = None
         if reference is not None:
             expected = reference["frames"][index - 1]
-            columns = {name: _decode(data, expected["probe_count"])
-                       for name, data in expected["columns"].items()}
+            baseline = {name: _decode(data, expected["probe_count"])
+                        for name, data in expected["columns"].items()}
+            if replay is not None:
+                replay.start(expected)
         if callers is not None:
-            callers.start(expected)
+            callers.start(None)
         with vm.consume_probes(observe):
             frame, profile = _frame(vm, checkpoint if index == 1 else None, timeout, **location)
         location = {}
@@ -361,7 +463,7 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
                    exit_code=profile["exit_code"], stdout=hashlib.sha256(frame["stdout"]).hexdigest(),
                    state=state)
         instructions += row["instructions"]
-        if reference is None:
+        if save:
             if callers is not None:
                 row["callers"] = callers.encoded()
             if recording:
@@ -372,7 +474,7 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             if remaining < 0:
                 raise ValueError("Visit reference exceeds 64 MiB")
             report["frames"].append(row)
-        else:
+        if expected is not None:
             for hit in range(count + 1, expected["probe_count"] + 1):
                 diff.add(index, "removed", hit)
             for name in ("exit_code", "stdout"):
@@ -381,7 +483,7 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
             changed = [name for name, value in state.items() if expected["state"][name] != value]
             if changed:
                 diff.add(index, "state", names=changed)
-    if reference is None:
+    if save:
         if not any(counts):
             raise RuntimeError(f"No visits to {key} in {frames} frame(s)")
         if callers is not None:
@@ -396,8 +498,13 @@ def _run(vm, checkpoint, target, frames, timeout, reference=None, diff=None):
                     remaining -= recording.groups.size
             if remaining < callers.size:
                 raise ValueError("Visit reference exceeds 64 MiB")
-        return report
-    return dict(schema="nil.visit-diff.v1", generation=generation, target=target, frames=frames,
-                counts=counts, visits=sum(counts), instructions=instructions, matched=diff.count == 0,
-                difference_count=diff.count, differences=diff.rows,
-                omitted_differences=diff.count - len(diff.rows))
+        if reference is None:
+            return report
+        validate_visits(report)
+    result = dict(schema="nil.visit-diff.v1", generation=generation, target=target, frames=frames,
+                  counts=counts, visits=sum(counts), instructions=instructions, matched=diff.count == 0,
+                  difference_count=diff.count, differences=diff.rows,
+                  omitted_differences=diff.count - len(diff.rows))
+    if retain:
+        result["reference"] = report
+    return result
