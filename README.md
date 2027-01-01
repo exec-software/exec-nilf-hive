@@ -753,6 +753,26 @@ a zero-based compiler offset. `Source.locate(offset)` returns the innermost
 graph instruction, or None for non-graph bytes. The location must refer
 to the same source revision.
 
+### Find graph calls by target
+
+```sh
+python3 -m hive hive/samples/05-points.hvb --calls
+python3 -m hive hive/samples/05-points.hvb main --calls --target delta
+python3 -m hive hive/samples/05-points.hvb main 22 --slice up
+```
+
+The second command finds `delta` at node 22. The third follows its inputs.
+Use `source.calls("main", target="delta")` in Python. Omit the function
+to search the module, including graph tests. The `nil.calls.v1` response
+lists each site's `function`, `call` ID, `op`, `target`, `receiver` ID
+(`null` for direct calls) and `discard` flag. Use the exact target shown
+by a node query, including any module qualifiers. Filtering precedes
+`--skip` and `--limit`. The default page holds 32 sites in wire order.
+
+Both arms of a choice count, even if one never runs. Method names identify
+the requested member. Dynamic dispatch can select different implementations
+at runtime. Tree expressions have no graph ID and are outside this query.
+
 ### Find calls evaluated before a choice
 
 ```sh
@@ -836,7 +856,7 @@ python3 -m hive light.hvb brighten 2 --origins light.origins.json
 python3 -m hive light.hvb brighten 3 --slice up --origins light.origins.json
 ```
 
-Use the same flag with `--offset`, `--line` or `--eager-calls`. The CLI
+Use the same flag with `--offset`, `--line`, `--calls` or `--eager-calls`. The CLI
 and `OriginMap.load(path, src)` check the exact graph bytes without
 opening any Python paths in the map. The map contains names and relative
 paths. Keep it private if those are sensitive. Saving requires a new file.
@@ -905,8 +925,9 @@ nilprofile --read run.json --by-target
 nilprofile --read run.json --function polynomial --sort instructions
 ```
 
-The first command executes the program. The others only read the
-capture. They need no source files or running VM. Pass `-I DIR` for imports,
+Capture takes one runnable source entry. Supply dependencies through imports.
+Compiled `.nil` images cannot serve as entries. The other commands only read
+the saved report and need no sources or running VM. Pass `-I DIR` for imports,
 `--timeout 60` for a deadline in seconds per compile or run (default 180),
 and program arguments after `--`. Programs read EOF on standard input.
 Their output is discarded, and other effects such as file writes still
@@ -1027,6 +1048,25 @@ outside graph nodes. Each function receives its own sites' costs. Work
 inside a callee belongs to that callee. A diff orders changed functions
 by absolute delta. Peak bytes cannot be summed across sites.
 
+### Compare an edit saved under a different name
+
+A graph site is identified by its recorded file, function and node ID. When
+you know a file moved, pair it explicitly to keep the edit visible. Use the
+exact names in the captures, including any directories.
+
+```sh
+nilprofile --read after.json --compare before.json --rename shore.hvb coast.hvb
+nilprofile --read after.json --compare before.json --rename shore.hvb coast.hvb --by-function
+```
+
+Python's `compare(before, after, renames={"shore.hvb": "coast.hvb"})`
+and `by_function(after, before=before, renames=...)` accept the same mapping.
+Each old name must occur only in the earlier graph sites and each new name
+only in the later ones. Pair up to 128 files with repeated `--rename`.
+The report records the mapping once in `renames` and uses the new file names
+for changes. It never opens the named sources. Use the function view if the
+edit also regenerated node IDs.
+
 ### Count calls after regenerating a graph
 
 Use `--sort calls` to find hot call sites across languages. Use
@@ -1039,10 +1079,18 @@ such as a print that lowers to a VM call, appear only in site rankings.
 
 ```sh
 nilprofile --read after.json --compare before.json --by-target
+nilprofile --read after.json --compare before.json --by-target --include-unchanged
+python3 -m hive main.hvb --calls --target blend
 ```
 
-In Python, use `hive.profile.call_targets(after, before=before)` or omit
-`before` to rank a single capture. Differences are ordered by magnitude.
+The first command shows changed counts, including local and qualified
+standard library targets. If both runs call the same targets equally often,
+`targets` is empty and `unchanged` counts how many names matched. The second
+command also lists those names, busiest first after all changed rows. The
+third locates every static site spelling `blend`, including unexecuted ones.
+
+In Python, use `hive.profile.call_targets(after, before=before, include_unchanged=True)`
+or omit both keywords to rank a single capture. Differences are ordered by magnitude.
 The target view requires complete captures with resolved graphs. Older
 v1 captures remain readable for the metrics they recorded. Requesting
 call counts on such a capture asks for a new measurement.

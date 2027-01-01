@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import heapq
 import json
@@ -24,6 +25,8 @@ SORTS = {"time": "ns", "instructions": "instructions", "calls": "calls", "alloca
 _WORK = ("ns", "instructions", "raises", "rethrows", "runtime_errors", "errors")
 _HEAP = ("allocated_bytes", "allocated_objects", "live_bytes", "peak_bytes")
 _MAX_REPORT = 64 * 1024 * 1024
+_ENTRY_HELP = ("provide one runnable Hivemind, Ny or Matrix source entry, "
+               "use -I DIR for imports and -- before guest arguments")
 
 
 def _read(path):
@@ -208,7 +211,7 @@ def capture(entry, *, includes=(), args=(), timeout=180, profiler=None, counts_o
         raise ValueError("timeout must be positive and finite")
     entry = Path(entry).resolve(strict=True)
     if entry.suffix.lower() not in (".hvb", ".ny", ".matrix", ".mat"):
-        raise ValueError("expected a Hivemind, Ny or Matrix entry file")
+        raise ValueError(_ENTRY_HELP + ". Compiled .nil images are unsupported")
     worker, tools, stdlib = _sdk_tools(profiler)
     sources = _Sources(entry, tools / "nilassembler", stdlib, time.time_ns())
     with tempfile.TemporaryDirectory(prefix="nil-profile-") as folder:
@@ -451,13 +454,39 @@ def _index(profile, metric):
     return result
 
 
-def compare(before, after, *, sort="instructions", limit=10, function=None):
-    """Rank graph changes by magnitude. Match stable IDs across byte shifts."""
-    metric = _metric(before, sort, limit)
-    _metric(after, sort, limit)
+def _paired_sites(before, after, metric, renames):
+    """Translate only explicit one-to-one moves between recorded graph names."""
+    if before is None:
+        if renames is not None:
+            raise ValueError("graph renames require two captures")
+        return {}, _index(after, metric), {}
     if before["schema"] != after["schema"]:
         raise ValueError("compare two live frames or two standalone captures")
     old, new = _index(before, metric), _index(after, metric)
+    if renames is None:
+        return old, new, {}
+    if not isinstance(renames, Mapping) or len(renames) > 128:
+        raise ValueError("expected a mapping of at most 128 graph renames")
+    moves = dict(renames)
+    if not moves:
+        return old, new, {}
+    left = {key[0] for key in old}
+    right = {key[0] for key in new}
+    for source, target in moves.items():
+        if not (isinstance(source, str) and source and isinstance(target, str) and target
+                and source in left and source not in right and target in right and target not in left):
+            raise ValueError("rename requires a before-only and an after-only graph file as captured")
+    if len(set(moves.values())) != len(moves):
+        raise ValueError("graph renames must have distinct destinations")
+    paired = {(moves.get(file, file), name, node): row for (file, name, node), row in old.items()}
+    return paired, new, {"renames": moves}
+
+
+def compare(before, after, *, sort="instructions", limit=10, function=None, renames=None):
+    """Rank graph changes by stable ID, optionally mapping old file names to new ones."""
+    metric = _metric(before, sort, limit)
+    _metric(after, sort, limit)
+    old, new, moves = _paired_sites(before, after, metric, renames)
     changes = []
     for key in old.keys() | new.keys():
         file, name, node = key
@@ -471,13 +500,16 @@ def compare(before, after, *, sort="instructions", limit=10, function=None):
                             "before": previous, "after": current, "delta": current - previous})
     changes.sort(key=lambda r: (-abs(r["delta"]), r["file"], r["function"], r["id"]))
     previous, current = before["totals"][metric], after["totals"][metric]
-    return {"schema": "nil.profile-diff.v1", "capture": before["schema"], "sort": sort,
+    return {"schema": "nil.profile-diff.v1", "capture": before["schema"], "sort": sort, **moves,
             "metric": metric, "before": previous, "after": current, "delta": current - previous,
             "total": len(changes), "truncated": len(changes) > limit, "changes": changes[:limit]}
 
 
-def call_targets(report, *, before=None, function=None, limit=10):
+def call_targets(report, *, before=None, function=None, limit=10, include_unchanged=False):
     """Group VM calls by graph target spelling, even after regeneration changes IDs."""
+    if type(include_unchanged) is not bool or (include_unchanged and before is None):
+        raise ValueError("include_unchanged must be a boolean and requires a comparison when enabled")
+
     def counts(profile):
         _metric(profile, "calls", limit)
         if profile["schema"] != report["schema"]:
@@ -499,19 +531,23 @@ def call_targets(report, *, before=None, function=None, limit=10):
     else:
         old = counts(before)
         rows = []
+        unchanged = 0
         for name in old.keys() | new.keys():
             previous, current = old.get(name, 0), new.get(name, 0)
-            if previous != current:
+            if previous == current:
+                unchanged += 1
+            if previous != current or include_unchanged:
                 rows.append({"target": name, "before": previous, "after": current,
                              "delta": current - previous})
-        rows.sort(key=lambda r: (-abs(r["delta"]), r["target"]))
+        rows.sort(key=lambda r: (-abs(r["delta"]), 0 if r["delta"] else -r["after"], r["target"]))
         previous, current = sum(old.values()), sum(new.values())
-        summary = {"before": previous, "after": current, "delta": current - previous}
+        summary = {"before": previous, "after": current, "delta": current - previous,
+                   "unchanged": unchanged}
     return {"schema": "nil.call-targets.v1", "capture": report["schema"], **summary,
             "total": len(rows), "truncated": len(rows) > limit, "targets": rows[:limit]}
 
 
-def by_function(report, *, before=None, sort=None, limit=10):
+def by_function(report, *, before=None, sort=None, limit=10, renames=None):
     """Rank exclusive graph work by source file and function, independent of node IDs."""
     if sort is None:
         counts = isinstance(report, dict) and report.get("timing") is False
@@ -519,13 +555,16 @@ def by_function(report, *, before=None, sort=None, limit=10):
     if sort == "peak":
         raise ValueError("per-site peaks cannot be added across a function")
     metric = _metric(report, sort, limit)
+    if before is not None:
+        _metric(before, sort, limit)
+    left, right, moves = _paired_sites(before, report, metric, renames)
 
-    def group(profile):
+    def group(profile, sites):
         total = _counter(profile["totals"].get(metric))
         groups = {}
         # Validate the whole capture before grouping. Non-graph sites (host
         # languages and VM work) are included in total and omitted by _index.
-        for (file, name, node), row in _index(profile, metric).items():
+        for (file, name, node), row in sites.items():
             if not (isinstance(file, str) and file and isinstance(name, str) and name):
                 raise ValueError("invalid graph function identity")
             _counter(node)
@@ -539,21 +578,18 @@ def by_function(report, *, before=None, sort=None, limit=10):
             return {metric: current}
         return {"before": previous, "after": current, "delta": current - previous}
 
-    new, current, unassigned = group(report)
+    new, current, unassigned = group(report, right)
     if before is None:
         old, previous, prior_unassigned = {}, 0, 0
         scores = new
     else:
-        _metric(before, sort, limit)
-        if before["schema"] != report["schema"]:
-            raise ValueError("compare two live frames or two standalone captures")
-        old, previous, prior_unassigned = group(before)
+        old, previous, prior_unassigned = group(before, left)
         scores = {key: new.get(key, 0) - old.get(key, 0) for key in old.keys() | new.keys()
                   if old.get(key, 0) != new.get(key, 0)}
     keys = heapq.nsmallest(limit, scores, key=lambda key: (-abs(scores[key]), key))
     rows = [{"file": key[0], "function": key[1], **values(old.get(key, 0), new.get(key, 0))}
             for key in keys]
-    return {"schema": "nil.profile-functions.v1", "capture": report["schema"],
+    return {"schema": "nil.profile-functions.v1", "capture": report["schema"], **moves,
             "sort": sort, "metric": metric, **values(previous, current),
             "unattributed": values(prior_unassigned, unassigned),
             "total": len(scores), "truncated": len(scores) > limit, "functions": rows}
@@ -589,7 +625,8 @@ def main(argv=None, *, profiler=None):
     parser = _Parser(prog="nilprofile", description=__doc__, allow_abbrev=False,
                      epilog="For graph or source-line regression run nilprofile --regress --help. "
                             "Pass program arguments after --. Runs trusted programs with normal file effects.")
-    parser.add_argument("entry", type=Path, nargs="?", help="Hivemind, Ny or Matrix source")
+    parser.add_argument("entry", type=Path, nargs="?",
+                        help="one runnable Hivemind, Ny or Matrix source (compiled .nil unsupported)")
     parser.add_argument("-I", dest="includes", action="append", default=[], help="add import directory")
     parser.add_argument("--save", type=Path, help="save all sites (only totals with --summary) to a new file")
     parser.add_argument("--summary", action="store_true",
@@ -598,21 +635,29 @@ def main(argv=None, *, profiler=None):
     parser.add_argument("--read", type=Path, help="rank a saved file without executing code")
     parser.add_argument("--compare", type=Path, metavar="BEFORE",
                         help="with --read AFTER, show graph deltas from BEFORE")
+    parser.add_argument("--rename", nargs=2, action="append", metavar=("OLD", "NEW"),
+                        help="pair exact graph file names in node or function comparisons (repeatable)")
     parser.add_argument("--sort", choices=SORTS, help="rank by time (instructions for comparisons or counts-only)")
     parser.add_argument("--limit", type=int, help="show 1 to 128 sites (default 10)")
     parser.add_argument("--graph-only", action="store_true", help="only rank sites with graph IDs")
     parser.add_argument("--by-target", action="store_true",
-                        help="group call counts by the graph's target name, ignoring node IDs")
+                        help="group named graph calls by target, showing only changed counts on comparison")
+    parser.add_argument("--include-unchanged", action="store_true",
+                        help="with --by-target --compare, also list targets with equal counts")
     parser.add_argument("--by-function", action="store_true",
                         help="sum an additive metric by graph file and function, showing other work separately")
     parser.add_argument("--function", help="only rank nodes of this graph function")
     parser.add_argument("--timeout", type=float, help="seconds per compile or run (default 180)")
     cut = argv.index("--") if "--" in argv else len(argv)
     parser.private_errors = "--summary" in argv[:cut]
-    opts = parser.parse_args(argv[:cut])
+    opts, extra = parser.parse_known_args(argv[:cut])
+    if extra:
+        if opts.entry is not None and not extra[0].startswith("-"):
+            parser.error(_ENTRY_HELP)
+        parser.error("unrecognized arguments: " + " ".join(extra))
     parser.private_errors = False
     if opts.summary and (opts.sort or opts.limit is not None or opts.graph_only or opts.by_target or opts.by_function
-                         or opts.function is not None or opts.compare):
+                         or opts.function is not None or opts.compare or opts.rename or opts.include_unchanged):
         parser.error("--summary cannot filter, rank or compare sites")
     if opts.limit is None:
         opts.limit = 10
@@ -622,6 +667,15 @@ def main(argv=None, *, profiler=None):
         parser.error("provide one source entry or --read")
     if opts.compare is not None and opts.read is None:
         parser.error("--compare requires --read AFTER")
+    renames = None
+    if opts.rename:
+        if opts.compare is None or opts.by_target:
+            parser.error("--rename requires a node or function comparison")
+        renames = dict(opts.rename)
+        if len(renames) != len(opts.rename):
+            parser.error("--rename requires distinct source names")
+    if opts.include_unchanged and not (opts.by_target and opts.compare):
+        parser.error("--include-unchanged requires --by-target and --compare")
     if opts.by_function and (opts.by_target or opts.graph_only or opts.function is not None):
         parser.error("--by-function cannot be combined with --by-target, --graph-only or --function")
     if opts.by_function and opts.sort == "peak":
@@ -649,13 +703,14 @@ def main(argv=None, *, profiler=None):
                 _save(opts.save, result)
         elif opts.by_target:
             result = call_targets(report, before=read(opts.compare) if opts.compare else None,
-                                  limit=opts.limit, function=opts.function)
+                                  limit=opts.limit, function=opts.function,
+                                  include_unchanged=opts.include_unchanged)
         elif opts.by_function:
             result = by_function(report, before=read(opts.compare) if opts.compare else None,
-                                 sort=opts.sort, limit=opts.limit)
+                                 sort=opts.sort, limit=opts.limit, renames=renames)
         elif opts.compare is not None:
             result = compare(read(opts.compare), report, sort=opts.sort or "instructions",
-                             limit=opts.limit, function=opts.function)
+                             limit=opts.limit, function=opts.function, renames=renames)
         else:
             result = rank(report, sort=opts.sort, limit=opts.limit,
                           graph_only=opts.graph_only, function=opts.function)

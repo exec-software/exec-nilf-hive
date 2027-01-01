@@ -20,7 +20,7 @@ def main():
     parser.add_argument("id", nargs="?", type=int)
     parser.add_argument("-I", dest="includes", action="append", default=[])
     parser.add_argument("--origins", type=Path, metavar="MAP",
-                        help="include author locations for a node, slice or eager-call query")
+                        help="include author locations for a node, slice or call query")
     position = parser.add_mutually_exclusive_group()
     position.add_argument("--offset", type=int, help="zero-based diagnostic byte offset")
     position.add_argument("--line", type=int, help="one-based NIL runtime or debugger location")
@@ -28,6 +28,9 @@ def main():
     actions.add_argument("--diff", type=Path, metavar="OTHER", help="compare two graphs by function and node ID")
     actions.add_argument("--copy-graphs", nargs="+", metavar=("SOURCE", "NAME"),
                          help="copy named graph bodies from another .hvb module")
+    actions.add_argument("--calls", action="store_true",
+                         help="list named graph call sites, including method calls (default limit 32)")
+    parser.add_argument("--target", metavar="NAME", help="filter --calls by exact target name")
     actions.add_argument("--eager-calls", action="store_true",
                          help="find call results used only by one eager select arm")
     actions.add_argument("--find-int", type=int, metavar="INTEGER",
@@ -63,8 +66,11 @@ def main():
         parser.error("an edit needs a function and node ID")
     if args.find_int is not None and (args.function is None or args.id is not None):
         parser.error("--find-int requires a function without a node ID")
-    if args.eager_calls and (locating or args.id is not None):
-        parser.error("--eager-calls takes a module or function without a location")
+    if args.target is not None and not args.calls:
+        parser.error("--target requires --calls")
+    call_query = args.calls or args.eager_calls
+    if call_query and (locating or args.id is not None):
+        parser.error("call queries take a module or function without a location")
     if args.slice and args.id is None and not locating:
         parser.error("a slice needs a function and node ID")
     if args.diff is not None and (locating or args.function is not None):
@@ -79,8 +85,8 @@ def main():
     if (args.apply or args.o is not None) and not (editing or copying):
         parser.error("publication requires an edit")
     node_query = not editing and (locating or args.id is not None)
-    if args.origins is not None and not (node_query or args.eager_calls):
-        parser.error("--origins requires a read-only node, --slice or --eager-calls query")
+    if args.origins is not None and not (node_query or call_query):
+        parser.error("--origins requires a read-only node, --slice, --calls or --eager-calls query")
     try:
         source = Source(args.path, includes=args.includes)
         origins = OriginMap.load(args.origins, source) if args.origins is not None else None
@@ -95,13 +101,17 @@ def main():
             result = {"graphs": names}
         elif args.diff is not None:
             result = source.diff(Source(args.diff), limit=32 if args.limit is None else args.limit)
-        elif args.eager_calls:
-            result = source.eager_calls(args.function, limit=32 if args.limit is None else args.limit,
-                                        skip=args.skip or 0)
+        elif call_query:
+            limit = 32 if args.limit is None else args.limit
+            if args.calls:
+                result = source.calls(args.function, target=args.target, limit=limit, skip=args.skip or 0)
+            else:
+                result = source.eager_calls(args.function, limit=limit, skip=args.skip or 0)
             if origins is not None:
                 for row in result["calls"]:
                     row["origin"] = origins.locate(row["function"], row["call"])
-                    row["select_origin"] = origins.locate(row["function"], row["select"])
+                    if args.eager_calls:
+                        row["select_origin"] = origins.locate(row["function"], row["select"])
         elif args.find_int is not None:
             skip = args.skip or 0
             limit = 32 if args.limit is None else args.limit
