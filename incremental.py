@@ -101,18 +101,10 @@ def plan(book, *, sources, targets, limit=16):
                 sources=dict(sources), targets=result)
 
 
-@contextmanager
-def recompute(book, *, sources, targets):
-    """Yield a fork with new derived assets and an execution report. Save inside the context.
-
-    Map each old input name to a recorded replacement in this book. Map each old
-    target to (fresh name, callable). The callable must be the same deterministic
-    bytes -> bytes transform used for the original ranges. Unmapped bytes are
-    constants. Layout, dependency intervals and sizes must remain unchanged.
-    """
+def _configuration(book, sources, targets):
+    """Validate transforms and destinations for both one-shot and session updates."""
     _require(type(targets) is dict, "expected named transforms")
     order = _validate(book, sources, list(targets))
-    sources = sources.copy()
     names, transforms = sources.copy(), {}
     existing = set(book._assets)
     count = len(book._edges)
@@ -126,7 +118,36 @@ def recompute(book, *, sources, targets):
         _require(len(existing) < _MAX_ASSETS and count <= _MAX_EDGES, "capture capacity exceeded")
         existing.add(new)
         names[old], transforms[old] = entry
+    return order, names, transforms
 
+
+def _render(transform, data, length):
+    result = transform(data)
+    _require(type(result) is bytes and len(result) == length,
+             "transform must return immutable bytes of the original length")
+    return result
+
+
+def _attach(child, name, view, edges, names):
+    """Rebind every dependency even when the output bytes have stayed the same."""
+    child.asset(name, view)
+    for edge in edges:
+        src = edge["source"]
+        child.derive(name, edge["offset"], edge["length"], source=names[src["asset"]],
+                     source_offset=src["offset"], source_length=src["length"])
+
+
+@contextmanager
+def recompute(book, *, sources, targets):
+    """Yield a fork with new derived assets and an execution report. Save inside the context.
+
+    Map each old input name to a recorded replacement in this book. Map each old
+    target to (fresh name, callable). The callable must be the same deterministic
+    bytes -> bytes transform used for the original ranges. Unmapped bytes are
+    constants. Layout, dependency intervals and sizes must remain unchanged.
+    """
+    order, names, transforms = _configuration(book, sources, targets)
+    sources = sources.copy()
     child = book.fork()
     stats = {}
     with ExitStack() as stack:
@@ -144,9 +165,7 @@ def recompute(book, *, sources, targets):
                 if source not in sources and data == book.view(source).read(start, size):
                     continue
                 at, length = edge["offset"], edge["length"]
-                result = transforms[old](data)
-                _require(type(result) is bytes and len(result) == length,
-                         "transform must return immutable bytes of the original length")
+                result = _render(transforms[old], data, length)
                 calls += 1
                 rendered += length
                 previous = view.read(at, length)
@@ -161,13 +180,8 @@ def recompute(book, *, sources, targets):
                 segments = receipt["changed_segments"]
                 archive = stack.enter_context(DataArchive.open(path, expected=receipt["root_sha256"]))
                 view = AssetView(archive)
-            child.asset(new, view)
             edges = book._ranges[old][1]
-            # Rebind even byte-identical ranges. Their writer may have changed.
-            for edge in edges:
-                src = edge["source"]
-                child.derive(new, edge["offset"], edge["length"], source=names[src["asset"]],
-                             source_offset=src["offset"], source_length=src["length"])
+            _attach(child, new, view, edges, names)
             stats[old] = dict(asset=new, root_sha256=view.archive.root_sha256,
                               ranges=len(edges), recomputed=calls, reused=len(edges) - calls,
                               recomputed_bytes=rendered, changed_ranges=len(edits),
