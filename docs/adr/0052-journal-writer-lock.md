@@ -34,6 +34,10 @@ journal. It contains no source, lock state or recovery data. Readers can
 inspect an existing journal without creating it. Stop all editors before
 moving a journal or changing SDK versions.
 
+Ship the lock tests in the Djinn source package so a rebuilt component can
+repeat these checks alongside its matching compiler definitions. The runtime
+archive contains no test code.
+
 ## Verification
 
 Run `python3 -B tests/test_journal_locks.py` in the initialized framework’s Hive

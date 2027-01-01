@@ -42,6 +42,7 @@ object
       item is "samples"
       item is "session.py"
       item is "stream.py"
+      item is "tests"
       item is "ui.py"
       item is "visits.py"
       item is "writer.py"
