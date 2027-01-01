@@ -698,7 +698,7 @@ image graphs directly to an archive. The supported media layouts are
 integer PCM WAV and single-stream uncompressed BGR24 AVI. Keep the
 archive open and stable for the view's lifetime. Replay compares a
 changed value in the same layout and requires the matched POSIX SDK.
-See [ADR 0049](docs/adr/0049-semantic-views.md) for the precise limits.
+See [the semantic views decision](docs/adr/0049-semantic-views.md) for the precise limits.
 
 ## Bytes, markup and structured data
 
