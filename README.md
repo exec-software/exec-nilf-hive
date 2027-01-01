@@ -694,11 +694,64 @@ with DataArchive.open("clip.hva", expected=video_root) as archive:
 ```
 
 `pack_video(frames, "clip.hva", count=90, fps=12)` streams BGR24
-image graphs directly to an archive. The supported media layouts are
-integer PCM WAV and single-stream uncompressed BGR24 AVI. Keep the
-archive open and stable for the view's lifetime. Replay compares a
-changed value in the same layout and requires the matched POSIX SDK.
+image graphs directly to an archive. Use this for single-stream,
+uncompressed BGR24 AVI. Replay requires the matched POSIX SDK.
 See [the semantic views decision](docs/adr/0049-semantic-views.md) for the precise limits.
+
+### Watch text, audio and video
+
+Pack files with `python3 -m hive.archive pack input -o source.hva`.
+Views use zero-based coordinates. Keep the archive open and stable.
+Pin the original from a trusted source when accepting a change.
+
+```python
+from hive.archive import DataArchive
+from hive.views import AssetView
+
+with DataArchive.open("caption.hva", expected=original_root) as source:
+    view = AssetView(source)
+    word = view.text(0, 0, 5)
+    next_root = word.replace("edited.hva", "湖")["root_sha256"]
+    with DataArchive.open("edited.hva", expected=next_root) as edited:
+        other = AssetView(edited)
+        print(word.watch(other.text(0, 0)))
+        print(word.replay(other.text(0, 0))["runs"])
+```
+
+Text uses UTF-8 with an optional BOM, or BOM-marked UTF-16 in
+either byte order. Line endings stay intact. Columns count Unicode
+scalars, so an emoji can occupy one column and four UTF-8 bytes.
+Select 1–1024 scalars on one line. A replacement can change length.
+`--value-file` accepts literal UTF-8, including NUL, without trimming.
+Use `--other-count` if the second selection has a different length.
+
+```sh
+python3 -m hive.views inspect caption.hva --text 0 0 --count 5
+python3 -m hive.views replace caption.hva --text 0 0 --count 5 --value '湖' --expect-root "$A" -o edited.hva
+python3 -m hive.views watch caption.hva edited.hva --text 0 0 --count 5 --other-count 1 --expect-root "$A" --expect-other "$B"
+python3 -m hive.views inspect audio.hva --sample 80000 1
+python3 -m hive.views inspect picture.hva --plane 20 Y 144 81
+python3 -m hive.views window picture.hva --frame 20 --audio audio.hva --expect-root "$V" --expect-audio "$S"
+```
+
+Supply the approved original and edited text roots as `A` and `B`.
+A watch reports `changed` and `moved` separately. Compare it with
+`replay` to see the original value, rejection under the old approval,
+the approved change and restoration in a single live VM.
+
+Use `sample` for integer PCM WAV, AIFF and supported AIFF-C. For
+8-bit planar Y4M, `plane(frame, "U", x, y)` uses the U plane's own
+coordinates. On paired tracks starting at zero, pass the video and
+audio roots as `V` and `S`. The `window` command or
+`video.audio_window(frame, audio)` returns a half-open range of audio
+sample frames. At 12 fps and 48 kHz, frame 20 covers [80000, 84000).
+Keep a compressed original and any externally decoded tracks separate.
+
+To check a known write against a recorded probe, use
+`from hive import visit_matches`, then
+`visit_matches(reference, frame, hit, {"5": 170})`. Debugger frame
+and hit numbers start at one. Verify the cursor and output too.
+See [the media watch decision](docs/adr/0050-media-watches.md) for limits.
 
 ## Bytes, markup and structured data
 

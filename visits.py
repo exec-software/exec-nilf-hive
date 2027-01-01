@@ -153,6 +153,31 @@ def validate_visits(report):
         raise ValueError("Unused visit caller")
 
 
+def visit_matches(reference, frame, hit, values):
+    """Check supplied observations against one visit, using one-based frame and hit.
+
+    A missing input differs from a visible null. Matching is evidence of
+    equal recorded values, not proof that a particular store took place.
+    """
+    validate_visits(reference)
+    if type(frame) is not int or not 1 <= frame <= len(reference["frames"]):
+        raise ValueError("Visit frame out of range")
+    row = reference["frames"][frame - 1]
+    if type(hit) is not int or not 1 <= hit <= row["probe_count"]:
+        raise ValueError("Visit hit out of range")
+    if (not isinstance(values, dict) or not 1 <= len(values) <= 128
+            or any(not isinstance(k, str) or not 1 <= len(k.encode()) <= 128 for k in values)):
+        raise ValueError("Expected 1..128 named visit values")
+    offset = (hit - 1) * _WIDTH
+    for key, value in values.items():
+        if key not in row["columns"]:
+            return False
+        column = _decode(row["columns"][key], row["probe_count"])
+        if column[offset:offset + _WIDTH] != _digest(value):
+            return False
+    return True
+
+
 class _Differences:
     def __init__(self, limit, details):
         self.limit = limit

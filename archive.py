@@ -226,6 +226,32 @@ class DataArchive:
 
         return dict(_write(output, self.size, graphs()), previous_root=self.root_sha256)
 
+    def splice(self, output, offset, length, data):
+        """Replace a bounded span and stream a canonical archive, even if its size changes."""
+        if type(data) is not bytes or len(data) > _MAX:
+            raise ValueError("expected at most 8 MiB of replacement bytes")
+        _index(length, _MAX + 1, "length")
+        end = self._range(offset, length)
+        if length == len(data) and length:
+            return self.replace(output, offset, data)
+
+        def chunks():
+            for i in range(len(self._edges)):
+                graph = self.segment(i)  # Check even a leaf that is completely removed.
+                base = i * _SEGMENT
+                if offset > base:
+                    yield graph.read(0, min(offset - base, graph.size))
+                if base <= offset < base + graph.size:
+                    yield data
+                if end < base + graph.size:
+                    start = max(0, end - base)
+                    yield graph.read(start, graph.size - start)
+            if offset == self.size:
+                yield data
+
+        receipt = pack_chunks(chunks(), output, size=self.size - length + len(data))
+        return dict(receipt, previous_root=self.root_sha256)
+
     def replay(self, other, offset):
         """Probe one byte in a changed segment and restore it in the same VM."""
         from .data import replay_byte
