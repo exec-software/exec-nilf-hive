@@ -1,0 +1,157 @@
+!!! Read one value from a pinned HVD1 graph. No source code or file paths
+!!! from the graph are executed, opened or interpolated into the reply.
+book hivepick
+
+read everything from nil.std.core
+read nil.std.hive.data
+read arg_count, arg from nil.std.system
+read read_regular_bytes, read_u32_le, read_i32_le from nil.std.io
+read byte_at, from_bytes from nil.std.text
+read hivespan
+
+!!! Decimal only. Accumulate in i64 and narrow after checking the limit.
+coordinate receives index as number, maximum as number returns override integer begin paragraph
+    value token is arg with index
+    value count is the length of token
+    when count is less than 1 or count is greater than 7 then give minus 1 end when
+    variable total as number is 0
+    repeat for i from 0 to count
+        value digit is (byte_at with token, i) minus 48
+        when digit is less than 0 or digit is greater than 9 then give minus 1 end when
+        set total to total times 10 plus digit
+        when total is greater than maximum then give minus 1 end when
+    end repeat
+    give total becomes override integer
+end paragraph
+
+refuse receives reason as text, status as override integer returns override integer begin paragraph
+    say formatted begin text
+        {{"schema":"hive.pick.v1","error":"{reason}"}}
+    end text
+    give status
+end paragraph
+
+!!! Build the hex result in linear space without a succession of larger strings.
+hex-window receives data as array of override byte returns text begin paragraph
+    value digits is "0123456789abcdef"
+    variable encoded as array of override byte is []
+    repeat for each octet in data
+        value n is octet becomes number
+        evaluate encoded.push with ((byte_at with digits, (n over 16)) becomes override byte)
+        evaluate encoded.push with ((byte_at with digits, (n remainder 16)) becomes override byte)
+    end repeat
+    give from_bytes with encoded
+end paragraph
+
+!!! Decode whole windows. The SDK checks the pin and the complete logical
+!!! page table, including references beyond the current window.
+decode-spans receives blob as array of override byte, pin as text, spans as pointer to override integer, size as override integer returns boolean begin paragraph
+    variable start as override integer is 0
+    repeat while start is less than size
+        variable amount is size minus start
+        when amount is greater than 4096 then set amount to 4096 end when
+        value data is nil.std.hive::hive_data_bytes with blob, pin, start, amount
+        when (the length of data) does not equal amount then give no end when
+        variable cursor as override integer is 0
+        repeat while cursor is less than amount
+            value decoded is read_i32_le with data, cursor, amount
+            when decoded.is-error with nothing then give no end when
+            set spans at ((start plus cursor) over 4) to decoded.unwrap with nothing
+            set cursor to cursor plus 4
+        end repeat
+        set start to start plus amount
+    end repeat
+    give yes
+end paragraph
+
+find-owner receives blob as array of override byte, pin as text, width as number, height as number, x as number, y as number returns override integer begin paragraph
+    !!! Use the unverified header only to bound allocation. No fields are
+    !!! published until decode-spans has checked the graph against the pin.
+    value logical is (read_u32_le with blob, 16, (the length of blob)).unwrap-or with 0
+    when logical is less than 16 or logical is greater than 32768 or (logical remainder 16) does not equal 0 then
+        give refuse with "graph", 1
+    end when
+    allocate spans as pointer to override integer sized (logical over 4)
+    when not (decode-spans with blob, pin, spans, (logical becomes override integer)) then
+        release spans
+        give refuse with "graph", 1
+    end when
+    value index is hivespan::owner with spans, (logical over 16), width, height, x, y
+    variable tag as override integer is 0
+    when index is at least 0 then set tag to spans at ((index times 4) plus 3) end when
+    release spans
+    when index is less than minus 1 then give refuse with "spans", 1 end when
+    when index equals minus 1 then
+        say begin text
+            {"schema":"hive.pick.v1","op":"owner","record":null,"value":null,"offset":null,"length":0}
+        end text
+    otherwise
+        say formatted begin text
+            {{"schema":"hive.pick.v1","op":"owner","record":{index},"value":{tag},"offset":{index times 16},"length":16}}
+        end text
+    end when
+    give 0
+end paragraph
+
+main returns override integer begin paragraph
+    value count is arg_count with nothing
+    when count is less than 1 then give refuse with "usage", 64 end when
+    value op is arg with 0
+    when op equals "--version" and count equals 1 then
+        say "hivepick @NIL_VERSION@"
+        give 0
+    end when
+    variable offset as override integer is 0
+    variable amount as override integer is 1
+    variable width as override integer is 0
+    variable height as override integer is 0
+    variable x as override integer is 0
+    variable y as override integer is 0
+    when op equals "byte" then
+        when count does not equal 4 then give refuse with "usage", 64 end when
+        set offset to coordinate with 3, 8388607
+    otherwise when op equals "bytes" then
+        when count does not equal 5 then give refuse with "usage", 64 end when
+        set offset to coordinate with 3, 8388607
+        set amount to coordinate with 4, 4096
+    otherwise when op equals "pixel" then
+        when count does not equal 5 then give refuse with "usage", 64 end when
+        set x to coordinate with 3, 16383
+        set y to coordinate with 4, 16383
+    otherwise when op equals "owner" then
+        when count does not equal 7 then give refuse with "usage", 64 end when
+        set width to coordinate with 3, 16384
+        set height to coordinate with 4, 16384
+        when width is less than 1 or height is less than 1 then give refuse with "arguments", 64 end when
+        set x to coordinate with 5, (width minus 1)
+        set y to coordinate with 6, (height minus 1)
+    otherwise
+        give refuse with "usage", 64
+    end when
+    when offset is less than 0 or amount is less than 1 then give refuse with "arguments", 64 end when
+    when x is less than 0 or y is less than 0 then give refuse with "arguments", 64 end when
+
+    value pin is arg with 2
+    when (the length of pin) does not equal 64 then give refuse with "graph", 1 end when
+    !!! HVD1 header, at most 16,384 edges and at most 8 MiB of payload.
+    value loaded is read_regular_bytes with (arg with 1), 8454164
+    when loaded.is-error with nothing then give refuse with "read", 1 end when
+    value blob is loaded.unwrap with nothing
+    when op equals "owner" then give find-owner with blob, pin, width, height, x, y end when
+    when op equals "bytes" then
+        value data is nil.std.hive::hive_data_bytes with blob, pin, offset, amount
+        when (the length of data) does not equal amount then give refuse with "graph", 1 end when
+        value encoded is hex-window with data
+        say formatted begin text
+            {{"schema":"hive.pick.v1","op":"bytes","value":"{encoded}"}}
+        end text
+        give 0
+    end when
+    value result is when op equals "byte" give (nil.std.hive::hive_data_byte with blob, pin, offset)
+        otherwise give (nil.std.hive::hive_data_pixel with blob, pin, x, y) end when
+    when result is less than 0 then give refuse with "graph", 1 end when
+    say formatted begin text
+        {{"schema":"hive.pick.v1","op":"{op}","value":{result}}}
+    end text
+    give 0
+end paragraph

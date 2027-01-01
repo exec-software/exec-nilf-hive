@@ -42,6 +42,7 @@ object
       item is "recover.py"
       item is "regress.py"
       item is "regression.py"
+      item is "native"
       item is "samples"
       item is "session.py"
       item is "stream.py"

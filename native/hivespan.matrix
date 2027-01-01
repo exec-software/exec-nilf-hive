@@ -1,0 +1,73 @@
+!!! Each row span is four signed 32-bit words in submission order:
+!!! x, y, length and an opaque tag. The caller owns the input storage.
+book hivespan
+
+public owner receives spans as pointer to override integer, count as number, width as number, height as number, px as number, py as number returns number begin paragraph
+    when count is less than 0 then
+        give minus 2
+    end when
+    when count is greater than 2048 then
+        give minus 2
+    end when
+    when width is less than 1 then
+        give minus 2
+    end when
+    when width is greater than 16384 then
+        give minus 2
+    end when
+    when height is less than 1 then
+        give minus 2
+    end when
+    when height is greater than 16384 then
+        give minus 2
+    end when
+    when px is less than 0 then
+        give minus 2
+    end when
+    when px is at least width then
+        give minus 2
+    end when
+    when py is less than 0 then
+        give minus 2
+    end when
+    when py is at least height then
+        give minus 2
+    end when
+
+    !!! Even an obscured or unrelated record must pass validation.
+    variable visible as number is minus 1
+    variable index as number is 0
+    repeat while index is less than count
+        value base as number is index times 4
+        value x as number is (spans at base) becomes number
+        value y as number is (spans at (base plus 1)) becomes number
+        value length as number is (spans at (base plus 2)) becomes number
+        when x is less than 0 then
+            give minus 2
+        end when
+        when x is at least width then
+            give minus 2
+        end when
+        when y is less than 0 then
+            give minus 2
+        end when
+        when y is at least height then
+            give minus 2
+        end when
+        when length is less than 1 then
+            give minus 2
+        end when
+        when length is greater than (width minus x) then
+            give minus 2
+        end when
+        when y equals py then
+            when px is at least x then
+                when px is less than (x plus length) then
+                    set visible to index
+                end when
+            end when
+        end when
+        set index to index plus 1
+    end repeat
+    give visible
+end paragraph

@@ -948,6 +948,24 @@ visible owners in every map. Omitted ranges lose their writer. Undo
 and redo restore bytes and ownership together.
 See [moving projections](docs/adr/0055-moving-projections.md).
 
+## Query a data graph from Matrix
+
+The [hivepick tool](native/README.md) reads a byte, a byte window, a
+BGR24 pixel or the visible writer of a pixel from a pinned HVD1 graph.
+It emits one JSON record. For instance, a renderer can supply a graph
+of horizontal spans, then ask which command last covered a point.
+
+```sh
+hivepick owner commands.hvd "$COMMAND_PIN" 512 288 378 171
+```
+
+The NIL SDK builds the native command on x86-64 Linux with LLVM.
+Run `./djinn package --workload ai` in the framework checkout for the
+native and VM forms, this Python library, and the same span query as
+a [freestanding Matrix function](native/hivespan.matrix). See the
+[decision record](docs/adr/0056-native-graph-probes.md) for the host
+contract and limits.
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.
