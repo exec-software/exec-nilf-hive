@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
@@ -225,12 +226,7 @@ class DataArchive:
         del receipt["edits"], receipt["changed_segments"]
         return receipt
 
-    def replace_many(self, output, edits):
-        """Apply disjoint (offset, bytes) edits in any order. An empty batch copies the archive.
-
-        At most 65,536 edits, each 1 byte through 8 MiB and at most 64 MiB in total.
-        Check all original segments and repack each changed logical segment once.
-        """
+    def _ordered_edits(self, edits):
         ordered = []
         total = 0
         for offset, data in edits:
@@ -246,29 +242,71 @@ class DataArchive:
             if start < previous:
                 raise ValueError("overlapping archive edits")
             previous = end
+        return ordered
 
+    def _edited_segments(self, ordered, *, sparse):
+        """Apply a batch in logical order. Only publication needs the untouched leaves."""
+        pos = 0
+        for i in range(len(self._edges)):
+            base = i * _SEGMENT
+            stop = min(self.size, base + _SEGMENT)
+            if sparse and pos == len(ordered):
+                break
+            if pos == len(ordered) or ordered[pos][0] >= stop:
+                if not sparse:
+                    yield i, self.segment(i), False
+                continue
+            graph = self.segment(i)
+            original = graph.raw()
+            buf = bytearray(original)
+            while pos < len(ordered) and ordered[pos][0] < stop:
+                start, end, data = ordered[pos]
+                lo, hi = max(start, base), min(end, stop)
+                buf[lo - base:hi - base] = data[lo - start:hi - start]
+                if end > stop:
+                    break  # Resume the same edit in the next logical segment.
+                pos += 1
+            if buf != original:
+                yield i, DataGraph.pack(bytes(buf)), True
+            elif not sparse:
+                yield i, graph, False
+
+    def overlay(self, edits):
+        """Borrow this archive and replace fixed byte ranges in memory.
+
+        Keep the original open. Only touched leaves are read here. Use verify()
+        to check all referenced data. No-op batches return the current snapshot.
+        """
+        if self.size > _MAX_EDIT_BYTES:
+            raise ValueError("in-memory overlays require an archive of at most 64 MiB")
+        return self._overlay(self._ordered_edits(edits))
+
+    def _overlay(self, ordered):
+        """Apply a validated batch to a size-bounded archive."""
+        changes = {i: g for i, g, _ in self._edited_segments(ordered, sparse=True)}
+        if not changes:
+            return self
+        # Keep only the current leaves and the original archive, never the edit history.
+        source = self
+        if isinstance(self, _Overlay):
+            source = self._source
+            changes = {**self._changes, **changes}
+        changes = {i: g for i, g in changes.items() if bytes.fromhex(g.sha256) != source._edges[i]}
+        return _Overlay(source, changes) if changes else source
+
+    def replace_many(self, output, edits):
+        """Apply disjoint (offset, bytes) edits in any order. An empty batch copies the archive.
+
+        At most 65,536 edits, each 1 byte through 8 MiB and at most 64 MiB in total.
+        Check all original segments and repack each changed logical segment once.
+        """
+        ordered = self._ordered_edits(edits)
         changed = 0
 
         def graphs():
             nonlocal changed
-            pos = 0
-            for i in range(len(self._edges)):
-                graph = self.segment(i)
-                base = i * _SEGMENT
-                stop = base + graph.size
-                if pos < len(ordered) and ordered[pos][0] < stop:
-                    original = graph.raw()
-                    buf = bytearray(original)
-                    while pos < len(ordered) and ordered[pos][0] < stop:
-                        start, end, data = ordered[pos]
-                        lo, hi = max(start, base), min(end, stop)
-                        buf[lo - base:hi - base] = data[lo - start:hi - start]
-                        if end > stop:
-                            break  # Resume the same edit in the next logical segment.
-                        pos += 1
-                    if buf != original:
-                        graph = DataGraph.pack(bytes(buf))
-                        changed += 1
+            for _, graph, modified in self._edited_segments(ordered, sparse=False):
+                changed += modified
                 yield graph
 
         receipt = _write(output, self.size, graphs())
@@ -319,6 +357,34 @@ class DataArchive:
         changed = [i for i in range(max(len(a), len(b)))
                    if i >= len(a) or i >= len(b) or a[i] != b[i]]
         return dict(changed=changed[:limit], total=len(changed), truncated=len(changed) > limit)
+
+
+class _Overlay(DataArchive):
+    """A canonical in-memory HVA1 index with sparse immutable graph replacements."""
+
+    def __init__(self, source, changes):
+        self._source = source
+        self._changes = {}
+        shared, sizes = {}, {}
+        table = bytearray(_HEADER.pack(b"HVA1", source.size))
+        for i, digest in enumerate(source._edges):
+            if i in changes:
+                graph = changes[i]
+                digest = bytes.fromhex(graph.sha256)
+                self._changes[i] = shared.setdefault(digest, graph)
+                length = len(bytes(graph))
+            else:
+                length = source._locations[digest][1]
+            table.extend(_ENTRY.pack(length, digest))
+            sizes[digest] = length
+        # Reuse the reader's offset, length and identity checks on the index alone.
+        super().__init__(BytesIO(table), len(table) + sum(sizes.values()), None)
+
+    def segment(self, index):
+        _index(index, len(self._edges), "segment")
+        if index in self._changes:
+            return self._changes[index]
+        return self._source.segment(index)
 
 
 def main(argv=None):

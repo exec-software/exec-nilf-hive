@@ -89,12 +89,16 @@ class TextIndex:
         self._view = view
         self._checkpoints = [(0, 0, self.bom)]
         self._block_offsets = array("Q", [self.bom])
-        self._block = lru_cache(maxsize=2)(self._read)
 
-    def _read(self, offset):
-        length = min(_BLOCK, self._view.size - offset)
-        return _Block(self._view.read(offset, length), self.encoding,
-                      offset + length == self._view.size)
+        # A cached bound method would keep its own index and blocks alive.
+        encoding = self.encoding
+
+        @lru_cache(maxsize=2)
+        def read(offset):
+            length = min(_BLOCK, view.size - offset)
+            return _Block(view.read(offset, length), encoding, offset + length == view.size)
+
+        self._block = read
 
     def _advance(self):
         point = self._checkpoints[-1]

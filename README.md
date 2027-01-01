@@ -881,6 +881,43 @@ constants. Changes to geometry, lengths, formats or dependencies need
 a new mapping or full render. Saving still verifies and writes a complete
 capture. See [the incremental decision](docs/adr/0053-incremental.md).
 
+### Preview several edits before saving
+
+Open the same original tracks once. A session addresses each slot by
+its original name, even while its contents change. This example uses
+Stillwater's 16-byte command records and a zero-based record number.
+
+```python
+from hive.data_session import DataSession
+from hive.provenance import Provenance
+from motion_tracks import RECORD, render_cue, render_audio
+
+targets = {"before-cues": ("next-cues", render_cue),
+           "before-audio": ("next-audio", render_audio)}
+with Provenance.open("tracks.hva", expected=root) as book:
+    with DataSession(book, sources={"before-commands": "draft-commands"},
+                     targets=targets) as live:
+        live.bind({"before-commands": "edited-commands"}, expected_revision=0)
+        offset = 166 * RECORD.size
+        record = live.view("before-commands").read(offset, RECORD.size)
+        x, y, width, rgb = RECORD.unpack(record)
+        edit = RECORD.pack(x, 172, width, rgb)
+        work = live.patch({"before-commands": [(offset, edit)]}, expected_revision=1)
+        cue = live.view("before-cues").text(166, 0, 24)
+        print(cue.value, live.trace("before-cues", cue)["status"], work["targets"])
+        live.undo(expected_revision=2)
+        receipt = live.freeze("recorded.hva", expected_revision=3)
+```
+
+An edit that changes bytes marks the whole source slot as unobserved.
+Undo or bind a recorded input to recover its writer. Use fresh selections
+after each accepted change, including undo and redo. Stale requests fail
+without updating the graph. Keep the parent open and serialize requests.
+The session holds up to eight previous snapshots by default and writes
+only on explicit freeze to a new path. A standalone
+`archive.overlay([(offset, data)])` provides the same in-memory edits
+without provenance. See [session limits and lifetimes](docs/adr/0054-data-sessions.md).
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.

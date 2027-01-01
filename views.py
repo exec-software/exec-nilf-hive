@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import weakref
 
 from ._aiff import AiffLayout, parse_aiff
 from ._text import TextCodec, TextIndex
@@ -135,7 +136,8 @@ class AssetView:
 
     @cached_property
     def _text(self):
-        return TextIndex(self)
+        # The view owns this index. Avoid retaining an obsolete revision.
+        return TextIndex(weakref.proxy(self))
 
     def text(self, line, column, count=1):
         """Select Unicode scalars on one line. CR, LF and CRLF each end a line."""
