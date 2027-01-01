@@ -18,11 +18,11 @@ import tempfile
 
 if __package__:
     from .author import _fragment, state
-    from .graph import OP, instruction, literal, uint
+    from .graph import OP, _BINARY, _OPERATOR_NAMES, instruction, literal, uint
     from .hvb import field, emit
 else:
     from author import _fragment, state
-    from graph import OP, instruction, literal, uint
+    from graph import OP, _BINARY, _OPERATOR_NAMES, instruction, literal, uint
     from hvb import field, emit
 
 
@@ -46,14 +46,6 @@ class Binary:
     operator: str
     left: int
     right: int
-
-
-# No && or ||: a graph instruction's operands are already-evaluated bindings,
-# so the short-circuiting spelled by 28 and 30 cannot happen. The decoder
-# rejects them too. Trace deferred operands with all_of or any_of.
-_BINARY = {"+": 13, "-": 14, "*": 15, "/": 16, "%": 17, "==": 19, "!=": 20,
-           "<": 21, ">": 22, "<=": 23, ">=": 24, "<<": 25, ">>": 26, "&": 27,
-           "|": 29, "^": 85}
 
 
 def _replacement(span, value):
@@ -399,13 +391,7 @@ class Source:
         elif op == "g_text":
             info["bytes"], _ = _uint(data, cursor)
         elif op in ("g_binary", "g_unary"):
-            operators = {value: name for name, value in _BINARY.items()}
-            operators.update({11: "..", 84: "mod", 86: "~", 87: "not",
-                              28: "&&", 30: "||"})
-            # A reserved or future operator byte should read as itself, not
-            # raise out of a query. 28 and 30 are named so an older file that
-            # predates their rejection still describes itself.
-            info["operator"] = operators.get(data[cursor], data[cursor])
+            info["operator"] = _OPERATOR_NAMES.get(data[cursor], data[cursor])
         elif op in ("g_method", "g_do_method", "g_field", "g_set_field", "g_cast"):
             _, cursor = _uint(data, cursor)
             info["target"] = _name(data, cursor)

@@ -13,7 +13,8 @@ from types import MappingProxyType
 import unicodedata
 
 from .author import scratchpad
-from .editor import Source, _sdk_root
+from .editor import Source, _sdk_root, _uint
+from .graph import uint
 from .session import LiveError, LiveSession
 
 
@@ -51,6 +52,68 @@ def _materialize(folder, files):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as f:
             f.write(data)
+
+
+class _IntegerEdits:
+    """Index only the host's original graph. A proposal never supplies offsets."""
+
+    def __init__(self, source):
+        self.source = source
+        self.slots = []
+
+    def allow(self, name, function, key, bounds):
+        label = f"{name} {function} node {key}"
+        if (not isinstance(bounds, tuple) or len(bounds) != 2
+                or any(type(n) is not int for n in bounds)
+                or not -(1 << 63) <= bounds[0] <= bounds[1] < 1 << 63):
+            raise ValueError(f"{label}: expected inclusive signed i64 limits")
+        try:
+            span = self.source._graph(function)[key]
+        except KeyError:
+            raise ValueError(f"{label}: missing or ambiguous node") from None
+        if span["name"] != "g_int":
+            raise ValueError(f"{label}: expected an integer literal")
+        if not bounds[0] <= self.source._details(span)["value"] <= bounds[1]:
+            raise ValueError(f"{label}: initial literal is outside limits")
+        # Protect the opcode and ID. Only the canonical ZigZag operand can vary.
+        _, start = _uint(bytes(self.source), span["offset"] + 1)
+        self.slots.append((start, span["end"], label, *bounds))
+
+    def check(self, name, data):
+        original = bytes(self.source)
+        if data == original:
+            return original
+        before, after = memoryview(original), memoryview(data)
+
+        def fixed(start, end, pos):
+            expected = before[start:end]
+            actual = after[pos:pos + len(expected)]
+            if expected != actual:
+                offset = start + next((i for i, (a, b) in enumerate(zip(expected, actual))
+                                       if a != b), len(actual))
+                node = self.source.locate(offset)
+                where = f"{node['function']} node {node['node']}" if node else f"byte {offset}"
+                raise PermissionError(f"{name} {where}: outside allowed integer edits")
+            return pos + len(expected)
+
+        start = pos = 0
+        for begin, end, label, low, high in self.slots:
+            pos = fixed(start, begin, pos)
+            # A signed i64 uses at most ten bytes. Do not search an untrusted
+            # buffer for a terminator or send a rejected proposal to the VM.
+            try:
+                raw, size = _uint(data[pos:pos + 10], 0)
+            except IndexError:
+                raise PermissionError(f"{label}: malformed integer") from None
+            if raw >= 1 << 64 or uint(raw) != data[pos:pos + size]:
+                raise PermissionError(f"{label}: noncanonical integer")
+            value = (raw >> 1) ^ -(raw & 1)
+            if not low <= value <= high:
+                raise PermissionError(f"{label}: integer outside limits")
+            start, pos = end, pos + size
+        if fixed(start, len(original), pos) != len(data):
+            raise PermissionError(f"{name}: extra bytes outside allowed integer edits")
+        return data
 
 
 def _replace(root_fd, name, staged):
@@ -94,6 +157,12 @@ class _BufferedSession(LiveSession):
     # boundary receipt even if the latest message is about a widget.
     boundary = None
     on_boundary = None
+    _guarded = False
+
+    def apply(self, candidate, *, timeout=120):
+        if self._guarded:
+            raise PermissionError("use LiveBuffer.push for guarded edits")
+        return super().apply(candidate, timeout=timeout)
 
     def _record(self, event):
         event = super()._record(event)
@@ -114,10 +183,14 @@ class LiveBuffer:
     bounds their source bytes plus the draft, counting shared blobs once.
     The current accepted snapshot must fit alongside a proposed revision.
     Set journal to a new file to durably retain verified sources for recovery.
+    Supply integer_limits={(path, function, node): (low, high)} to allow
+    only these signed literal edits against the trusted starting project.
+    An empty mapping locks all files. This restricts buffer submissions only.
     """
 
     def __init__(self, entry, files, *, sdk=None, history_limit=32,
-                 byte_limit=64 * 1024 * 1024, journal=None, **session_options):
+                 byte_limit=64 * 1024 * 1024, journal=None, integer_limits=None,
+                 **session_options):
         if any(type(n) is not int or n < 1 for n in (history_limit, byte_limit)):
             raise ValueError("history_limit and byte_limit must be positive integers")
         if not isinstance(files, Mapping) or not 1 <= len(files) <= 4096:
@@ -154,6 +227,7 @@ class LiveBuffer:
             if isinstance(includes, (str, bytes)):
                 raise TypeError("includes requires a sequence of directories")
             self._includes = tuple(self._root / p for p in includes) + (self._root,)
+            self._limits = self._integer_edits(integer_limits)
             if journal is not None:
                 from .journal import _Writer
                 self._journal = (journal if isinstance(journal, _Writer) else
@@ -161,6 +235,7 @@ class LiveBuffer:
                                                 history_limit, byte_limit))
             self.vm = _BufferedSession(self._entry, sdk=self._sdk, cwd=self._root,
                                        includes=self._includes, _buffered=True, **session_options)
+            self.vm._guarded = self._limits is not None
             if self._journal:
                 # Direct vm.wait() calls must also commit before they acknowledge a frame.
                 self.vm.on_boundary = self._observe
@@ -190,6 +265,34 @@ class LiveBuffer:
         if name not in self._draft:
             raise KeyError(f"unknown project file {name!r}")
         return name
+
+    def _integer_edits(self, limits):
+        if limits is None:
+            return None
+        if not isinstance(limits, Mapping):
+            raise TypeError("integer_limits requires a mapping")
+        edits, seen = {}, set()
+        for target, bounds in limits.items():
+            if not isinstance(target, tuple) or len(target) != 3:
+                raise ValueError("expected (path, function, node) in integer_limits")
+            path, function, key = target
+            name = _name(path)
+            if (name not in self._draft or not isinstance(function, str) or not function
+                    or type(key) is not int or not 0 < key < 1 << 32):
+                raise ValueError("invalid integer_limits target")
+            if (name, function, key) in seen:
+                raise ValueError("duplicate integer_limits target")
+            seen.add((name, function, key))
+            if name not in edits:
+                source = self.source(name)
+                if bytes(source) != self._draft[name]:
+                    raise RuntimeError("project changed while indexing integer limits")
+                self._draft[name] = bytes(source)  # Share the pinned baseline with history.
+                edits[name] = _IntegerEdits(source)
+            edits[name].allow(name, function, key, bounds)
+        for rule in edits.values():
+            rule.slots.sort()
+        return edits
 
     def _observe(self):
         # A caller may also drive the first frame or a rerun via live.vm.
@@ -287,8 +390,11 @@ class LiveBuffer:
     def _retain(self, draft):
         # Reserve room for a rejected draft without losing the last good frame.
         # Unchanged files share the exact same bytes between mapping snapshots.
-        seen = set()
-        remaining = self._byte_limit
+        # Policy baselines stay pinned even after their generation expires.
+        pinned = {id(bytes(rule.source)): len(bytes(rule.source))
+                  for rule in (self._limits or {}).values()}
+        seen = set(pinned)
+        remaining = self._byte_limit - sum(pinned.values())
         keep = []
         for version in (None, *reversed(self._versions)):
             files = draft if version is None else self._versions[version]
@@ -392,6 +498,10 @@ class LiveBuffer:
             if remaining < 0:
                 raise ValueError("batch exceeds byte_limit")
             if data != self._draft[name]:
+                if self._limits is not None:
+                    if name not in self._limits:
+                        raise PermissionError(f"{name}: file is read-only")
+                    data = self._limits[name].check(name, data)
                 # Reuse the accepted blob when repairing a rejected draft.
                 draft[name] = next((prior[name] for prior in reversed(self._versions.values())
                                    if prior[name] == data), data)
