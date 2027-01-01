@@ -67,6 +67,17 @@ class _Block:
         block = pos // _STRIDE
         return self.byte_offsets[block] + len(self.text[block * _STRIDE:pos].encode(self.encoding))
 
+    def position(self, offset):
+        """Count scalars ending before this byte, including within a multibyte scalar."""
+        if self.encoding == "utf-8" and self.text.isascii():
+            return offset
+        block = bisect_right(self.byte_offsets, offset) - 1
+        start = block * _STRIDE
+        data = self.text[start:start + _STRIDE].encode(self.encoding)
+        # A prefix ending inside a scalar leaves the incomplete bytes in the decoder.
+        decoder = codecs.getincrementaldecoder(self.encoding)()
+        return start + len(decoder.decode(data[:offset - self.byte_offsets[block]], final=False))
+
 
 class TextIndex:
     """Sparse line/column checkpoints with two decoded blocks, scoped to one view."""
@@ -77,6 +88,7 @@ class TextIndex:
         self.bom = len(bom)
         self._view = view
         self._checkpoints = [(0, 0, self.bom)]
+        self._block_offsets = array("Q", [self.bom])
         self._block = lru_cache(maxsize=2)(self._read)
 
     def _read(self, offset):
@@ -88,12 +100,29 @@ class TextIndex:
         point = self._checkpoints[-1]
         block = self._block(point[2])
         self._checkpoints.append(block.advance(*point))
+        self._block_offsets.append(self._checkpoints[-1][2])
         return block
 
     def validate(self):
         """Require well-formed text even in the portion past the selected range."""
         while self._checkpoints[-1][2] < self._view.size:
             self._advance()
+
+    def at(self, offset):
+        """Return the containing scalar's coordinates, or None for a BOM or line break."""
+        _index(offset, self._view.size, "offset")
+        if offset < self.bom:
+            return None
+        while self._block_offsets[-1] <= offset:
+            self._advance()
+        row, col, start = self._checkpoints[bisect_right(self._block_offsets, offset) - 1]
+        block = self._block(start)
+        pos = block.position(offset - start)
+        if block.text[pos] in "\r\n":
+            return None
+        relative = bisect_right(block.starts, pos)
+        column = pos - block.starts[relative - 1] if relative else col + pos
+        return row + relative, column
 
     def locate(self, line, column, count):
         for value, label in ((line, "line"), (column, "column")):

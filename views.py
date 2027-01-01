@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 import json
@@ -145,6 +146,51 @@ class AssetView:
     @cached_property
     def video(self):
         return self.y4m if self.read(0, min(9, self.size)) == b"YUV4MPEG2" else self.avi
+
+    def at(self, offset, kind, *, layout=None, start=0):
+        """Resolve a byte to its containing scalar. Headers, separators and padding return None."""
+        _index(offset, self.size, "offset")
+        _index(start, self.size + 1, "start")
+        if kind == "field":
+            stride, fields = _layout(layout)
+            if (self.size - start) % stride:
+                raise ValueError("incomplete final record")
+            if offset < start:
+                return None
+            record, within = divmod(offset - start, stride)
+            for name, (pos, codec) in fields.items():
+                if pos <= within < pos + codec.width:
+                    return self.field(layout, record, name, start=start)
+            raise AssertionError("unmapped packed field")
+        if layout is not None or start:
+            raise ValueError("layout and start require a field")
+        if kind == "text":
+            position = self._text.at(offset)
+            return self.text(*position) if position is not None else None
+        if kind == "sample":
+            audio = self.audio
+            sample = (offset - audio.offset) // (audio.bits // 8)
+            frame, channel = divmod(sample, audio.channels)
+            return self.sample(frame, channel) if 0 <= frame < audio.frames else None
+        if kind not in ("pixel", "plane"):
+            raise ValueError("expected text, sample, pixel, plane or field")
+        clip = self.avi if kind == "pixel" else self.y4m
+        frame = bisect_right(clip.offsets, offset) - 1
+        if frame < 0:
+            return None
+        pos = offset - clip.offsets[frame]
+        if kind == "pixel":
+            row, column = divmod(pos, clip.stride)
+            if row >= clip.height or column >= 3 * clip.width:
+                return None
+            y = row if clip.top_down else clip.height - 1 - row
+            return self.pixel(frame, column // 3, y)
+        for plane in ("Y",) if clip.chroma == "mono" else ("Y", "U", "V"):
+            width, height = clip.dimensions(plane)
+            if pos < width * height:
+                return self.plane(frame, plane, pos % width, pos // width)
+            pos -= width * height
+        return None
 
     def audio_window(self, frame, audio):
         """Locate the sample instants in [frame, frame + 1) on tracks starting at zero."""
@@ -340,10 +386,16 @@ def _selectors(cmd):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inspect", "replace", "watch", "replay", "frame", "window"):
+    for action in ("inspect", "replace", "watch", "replay", "frame", "window", "at"):
         cmd = commands.add_parser(action)
         cmd.add_argument("source", type=Path)
         cmd.add_argument("--expect-root", required=action != "inspect", help="trusted archive root SHA-256")
+        if action == "at":
+            cmd.add_argument("--offset", type=int, required=True)
+            cmd.add_argument("--kind", required=True, choices=("text", "sample", "pixel", "plane", "field"))
+            cmd.add_argument("--layout")
+            cmd.add_argument("--start", type=int, default=0)
+            continue
         if action == "window":
             cmd.add_argument("--frame", type=int, required=True)
             cmd.add_argument("--audio", type=Path, required=True)
@@ -368,7 +420,12 @@ def main(argv=None):
     try:
         with DataArchive.open(args.source, expected=args.expect_root) as source:
             view = AssetView(source)
-            if args.action == "window":
+            if args.action == "at":
+                selection = view.at(args.offset, args.kind, layout=args.layout, start=args.start)
+                result = dict(schema="hive.coordinate.v1", root_sha256=source.root_sha256,
+                              offset=args.offset, kind=args.kind,
+                              selection=selection.describe() if selection is not None else None)
+            elif args.action == "window":
                 with DataArchive.open(args.audio, expected=args.expect_audio) as audio:
                     result = view.audio_window(args.frame, AssetView(audio))
             elif args.action == "frame":
