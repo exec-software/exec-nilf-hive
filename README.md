@@ -588,6 +588,73 @@ to retrieve just one span. Change it with
 Outputs must be new files. Logical size is bounded at 8 MiB.
 See the [wire layout and trust model](docs/adr/0040-data-graphs.md).
 
+### Edit a frame and reconstruct it
+
+Use `--kind tga` for a Stillwater frame or `--kind png` for an opaque,
+noninterlaced RGB8 PNG with just IHDR, IDAT and IEND. The SDK validates
+and decodes the image into the same row graph. The TGA round trip keeps
+the original bytes. PNG preserves pixel values and may recompress them.
+Use `--kind bytes` for exact preservation of any small file.
+
+```sh
+python3 -m hive.data pack frame.tga --kind tga -o frame.hvd
+# Use the returned sha256 as A for this trusted capture.
+python3 -m hive.data set-pixel frame.hvd --expect "$A" --pixel 0 0 --rgb ffc040 -o edit.hvd
+python3 -m hive.data export frame.hvd --format tga --expect "$A" -o restored.tga
+cmp frame.tga restored.tga
+python3 -m hive.data export edit.hvd --format png -o edit.png
+```
+
+In Python, use `DataGraph.from_png(data)` or `DataGraph.from_tga(data)`.
+`b = a.with_pixel(0, 0, "ffc040")` returns a snapshot. Other rows that
+shared the old bytes stay intact. See [the image contract](docs/adr/0047-raster-roundtrip.md).
+
+### Stream arbitrary files
+
+For any file up to 64 GiB, use `hive.archive`. A `.hva` index points
+to 1 MiB HVD1 segments. You can inspect a byte, copy a range or recover
+the entire file. There is no file extension dispatch or media conversion.
+In this example, use a trusted recording larger than 1 MiB and an empty
+output directory. Set `PYTHONPATH` to the installed `hive.zip` first.
+
+```sh
+python3 -m hive.archive pack clip.wav -o clip.hva
+# Use the printed root_sha256 as R for this trusted input.
+python3 -m hive.archive inspect clip.hva --expect-root "$R" --offset 1048576
+python3 -m hive.archive verify clip.hva --expect-root "$R"
+python3 -m hive.archive export clip.hva --expect-root "$R" -o restored.wav
+cmp clip.wav restored.wav
+python3 -m hive.archive export clip.hva --expect-root "$R" --offset 1048574 --length 4 -o four.bin
+```
+
+```python
+from hive.archive import DataArchive, pack
+
+receipt = pack("clip.wav", "original.hva")
+with DataArchive.open("original.hva", expected=receipt["root_sha256"]) as source:
+    marker = source.read(1048574, 4)
+    changed = bytes(byte ^ 1 for byte in marker)
+    update = source.replace("revised.hva", 1048574, changed)
+    with DataArchive.open("revised.hva", expected=update["root_sha256"]) as revised:
+        assert source.diff(revised)["changed"] == [0, 1]
+        assert revised.read(1048574, 4) == changed
+        assert revised.replace("undo.hva", 1048574, marker)["root_sha256"] == source.root_sha256
+```
+
+`inspect` and `diff` compare or describe the index. An offset probe
+checks one segment. `verify` reads everything and returns `content_sha256`,
+the digest of the original file. Obtain `root_sha256` from a trusted
+source before accepting an archive. An index alone cannot vouch for a
+publisher. See the [wire format and limits](docs/adr/0048-binary-archives.md).
+
+Use `python3 -m hive.archive replay original.hva revised.hva --expect-root "$R" --expect-other "$S" --offset 1048576`
+with the two approved roots. The POSIX host stages just the changed segment
+from each revision and checks acceptance, stale-pin refusal and restoration.
+For a single opaque HVD1 graph, use `hive.data replay` with `--offset`.
+In all three languages call `nil::std::hive::hive_data_byte(blob, pin, offset)`
+through `nil.std.hive.data`. The pin covers the HVD1 bytes and the offset
+is local to that graph. Success returns 0 through 255. Failure returns −1.
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.
