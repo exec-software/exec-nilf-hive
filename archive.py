@@ -155,6 +155,16 @@ class DataArchive:
             raise ValueError(f"invalid byte graph at segment {index}")
         return graph
 
+    def wire_chunks(self):
+        """Stream the pinned archive for embedding. Check each unique payload once."""
+        yield _HEADER.pack(b"HVA1", self.size)
+        yield b"".join(_ENTRY.pack(self._locations[digest][1], digest) for digest in self._edges)
+        seen = set()
+        for i, digest in enumerate(self._edges):
+            if digest not in seen:
+                seen.add(digest)
+                yield bytes(self.segment(i))
+
     def locate(self, offset):
         """Follow a file offset through its segment to the shared physical page."""
         _index(offset, self.size, "offset")

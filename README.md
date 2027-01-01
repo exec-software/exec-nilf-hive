@@ -753,6 +753,50 @@ To check a known write against a recorded probe, use
 and hit numbers start at one. Verify the cursor and output too.
 See [the media watch decision](docs/adr/0050-media-watches.md) for limits.
 
+### Reopen a recorded writer after the VM exits
+
+Use `from hive.provenance import Provenance` for portable, opt-in
+captures. A host supplies the source bytes, observed visits, open
+asset views and the ranges its writer emitted. For a live comparison,
+`compare_visits(vm, baseline, retain=True)["reference"]` keeps the
+current visits from that same run. Use `VisitIndex` to check many
+observations against one validated reference.
+
+```python
+book = Provenance()
+book.asset("commands", commands)
+book.asset("frame", frame)
+book.visits("edited", reference, source=bytes(active_graph))
+book.record("commands", 2656, 16, visits="edited", frame=2, hit=293,
+            values={"3": 664, "5": 171}, following={"3": 668})
+pixel = frame.pixel(0, 378, 171)
+book.derive("frame", pixel.offset, 3, source="commands",
+            source_offset=2656, source_length=16)
+receipt = book.save("tick.hva")
+```
+
+This example uses the cursor and row from Stillwater. Assign ranges
+only after checking the emitted bytes and resolving overdraw. Asset
+coordinates and offsets start at zero. Visit frames and hits start at
+one. Keep the borrowed input archives open through `save`.
+
+After the application exits, reopen with the independently approved
+capture root. A typed query accepts the same selectors as `hive.views`.
+The reverse query lists the recorded effects of one visit.
+
+```sh
+python3 -m hive.provenance verify tick.hva --expect-root "$ROOT"
+python3 -m hive.provenance trace tick.hva --expect-root "$ROOT" --asset frame --pixel 0 378 171
+python3 -m hive.provenance outputs tick.hva --expect-root "$ROOT" --visits edited --frame 2 --hit 293
+python3 -m hive.provenance source tick.hva --expect-root "$ROOT" --visits edited -o snapshot.hvb
+```
+
+Missing evidence remains unknown. A root checks the capture's bytes.
+The host is responsible for linking an actual write to the correct
+visit. **Keep captures private.** They contain exact source snapshots,
+assets, fingerprints and selected observations. See the
+[writer evidence decision](docs/adr/0051-persistent-writers.md).
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.
