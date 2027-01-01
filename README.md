@@ -837,6 +837,50 @@ the asset and its mappings with `child.asset` and `child.derive`. Save
 to a fresh destination before closing the parent or any input archive.
 The result has its own root. See [the coordinate decision](docs/adr/0052-related-outputs.md).
 
+### Recompute only dependent ranges
+
+Given a saved capture with two command buffers and the original
+derived tracks, preview which intervals may need rebuilding. The
+planner uses the existing dependency edges and runs no transforms.
+
+```sh
+python3 -BS -m hive.incremental tracks.hva --expect-root "$ROOT" \
+  --source before-commands edited-commands \
+  --target before-cues --target before-audio
+```
+
+For a real update, supply the same trusted host functions used to
+produce the old data. Each takes the exact input interval as bytes
+and returns bytes of the original output length. The two encoders
+below come from Stillwater's `tools/motion_tracks.py`. Use a capture
+that has the original tracks but no assets named `next-*`.
+
+```python
+from hive.incremental import recompute
+from hive.provenance import Provenance
+from motion_tracks import render_cue, render_audio
+
+with Provenance.open("tracks.hva", expected=root) as book:
+    sources = {"before-commands": "edited-commands"}
+    targets = {"before-cues": ("next-cues", render_cue),
+               "before-audio": ("next-audio", render_audio)}
+    with recompute(book, sources=sources, targets=targets) as (child, work):
+        print(work["targets"])
+        receipt = child.save("next.hva")
+```
+
+Each edited asset gets a fresh name. The child links even reused
+output bytes to the replacement inputs. All original assets remain
+available. A transform returning identical bytes stops downstream
+work on those bytes. Include intermediate targets in a chain. Map a
+constant source to itself. Use `DataArchive.replace_many(output, edits)`
+for disjoint fixed-size `(offset, bytes)` patches with no transform.
+
+**Use only fixed layouts and unchanged transforms.** Unmapped bytes are
+constants. Changes to geometry, lengths, formats or dependencies need
+a new mapping or full render. Saving still verifies and writes a complete
+capture. See [the incremental decision](docs/adr/0053-incremental.md).
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.

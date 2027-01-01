@@ -14,6 +14,8 @@ from .data import DataGraph, _HEADER as _GRAPH_HEADER, _MAX, _PAGE, _index, _rea
 
 _SEGMENT = 1 << 20
 _COUNT = 65536
+_MAX_EDITS = 65536
+_MAX_EDIT_BYTES = 64 << 20
 _HEADER = struct.Struct("<4sQ")
 _ENTRY = struct.Struct("<I32s")
 _MAX_WIRE = _HEADER.size + _COUNT * (_ENTRY.size + _GRAPH_HEADER.size + _SEGMENT + 4 * (_SEGMENT // _PAGE))
@@ -218,23 +220,59 @@ class DataArchive:
                     output_sha256=digest.hexdigest())
 
     def replace(self, output, offset, data):
-        """Write a new archive, re-encoding only segments intersecting a fixed-size edit."""
-        if type(data) is not bytes or not 0 < len(data) <= _MAX:
-            raise ValueError("expected 1 byte through 8 MiB of replacement data")
-        end = self._range(offset, len(data))
+        """Write a new archive with one fixed-size edit."""
+        receipt = self.replace_many(output, [(offset, data)])
+        del receipt["edits"], receipt["changed_segments"]
+        return receipt
+
+    def replace_many(self, output, edits):
+        """Apply disjoint (offset, bytes) edits in any order. An empty batch copies the archive.
+
+        At most 65,536 edits, each 1 byte through 8 MiB and at most 64 MiB in total.
+        Check all original segments and repack each changed logical segment once.
+        """
+        ordered = []
+        total = 0
+        for offset, data in edits:
+            if type(data) is not bytes or not 0 < len(data) <= _MAX:
+                raise ValueError("expected 1 byte through 8 MiB of replacement data")
+            total += len(data)
+            if len(ordered) >= _MAX_EDITS or total > _MAX_EDIT_BYTES:
+                raise ValueError("expected at most 65536 edits and 64 MiB of replacement data")
+            ordered.append((offset, self._range(offset, len(data)), data))
+        ordered.sort(key=lambda edit: edit[0])
+        previous = 0
+        for start, end, _ in ordered:
+            if start < previous:
+                raise ValueError("overlapping archive edits")
+            previous = end
+
+        changed = 0
 
         def graphs():
+            nonlocal changed
+            pos = 0
             for i in range(len(self._edges)):
                 graph = self.segment(i)
-                start = i * _SEGMENT
-                lo, hi = max(offset, start), min(end, start + graph.size)
-                if lo < hi:
-                    buf = bytearray(graph.raw())
-                    buf[lo - start:hi - start] = data[lo - offset:hi - offset]
-                    graph = DataGraph.pack(bytes(buf))
+                base = i * _SEGMENT
+                stop = base + graph.size
+                if pos < len(ordered) and ordered[pos][0] < stop:
+                    original = graph.raw()
+                    buf = bytearray(original)
+                    while pos < len(ordered) and ordered[pos][0] < stop:
+                        start, end, data = ordered[pos]
+                        lo, hi = max(start, base), min(end, stop)
+                        buf[lo - base:hi - base] = data[lo - start:hi - start]
+                        if end > stop:
+                            break  # Resume the same edit in the next logical segment.
+                        pos += 1
+                    if buf != original:
+                        graph = DataGraph.pack(bytes(buf))
+                        changed += 1
                 yield graph
 
-        return dict(_write(output, self.size, graphs()), previous_root=self.root_sha256)
+        receipt = _write(output, self.size, graphs())
+        return dict(receipt, previous_root=self.root_sha256, edits=len(ordered), changed_segments=changed)
 
     def splice(self, output, offset, length, data):
         """Replace a bounded span and stream a canonical archive, even if its size changes."""

@@ -10,6 +10,7 @@ object
       item is "SECURITY.md"
       item is "__init__.py"
       item is "__main__.py"
+      item is "incremental.py"
       item is "provenance.py"
       item is "_aiff.py"
       item is "_text.py"
