@@ -262,6 +262,39 @@ function include its type, as in
 `g.call("nil::std::core::Convert::i64_to_text", n)`. For an instance
 method use `result.method("is_ok")` or `g.apply("get", 0, receiver=items)`.
 
+You can pass a declaration directly as the target of `call`, `invoke` or
+`apply`. Emit on the **caller**. A test has its own caller and node IDs.
+
+```python
+from hive import Graph, check, current, fn, test, unit
+
+step = Graph("next_level", ["x"])
+step.ret(step.args[0] + 1)
+
+@fn(defer=True)
+def twice(x):
+    return x * 2
+
+entry = Graph()
+entry.print(entry.apply(twice, args=(entry.call(step, 20),)))
+entry.ret(0)
+
+@test("next level")
+def level_test():
+    check(current().call(step, 20) == 21)
+
+program = unit(step, twice, entry, level_test)
+```
+
+The target contributes only its declared name. This keeps deferred bodies
+untraced until needed. Include each local declaration in `unit` once.
+For an imported function, use its qualified name and the matching import.
+Use `invoke` for a discarded result. Only `apply` takes a list or tuple
+through `args=`, as an alternative to positional arguments. For example,
+`g.apply("get", receiver=lines, args=(i,))` reads the same element as
+`g.apply("get", i, receiver=lines)`. On `g.call(f, args=x)`, the name
+`args` belongs to the NIL function.
+
 **Both inputs to `select` have already run.** Guard an unwrap inside a
 `choose` callback. Creating the unwrapped value before the choice can
 raise even on the path where you wanted a fallback.
@@ -355,6 +388,24 @@ program = unit(shade, pixel)
 
 Writing `(x > 0).select(shade(x), 0)` calls `shade` even when the
 condition is false. This can matter for writes and faults as well as cost.
+
+Combine already computed Booleans with `all_of_values` or `any_of_values`.
+Both accept two or more conditions, including plain Boolean literals.
+The same methods are available on `Graph`. Each additional binding costs
+one strict selection. A call supplied as an argument runs even when the
+first argument already determines the result.
+
+```python
+from hive import all_of_values, any_of_values, fn
+
+@fn
+def on_screen(x, y) -> bool:
+    return all_of_values(x >= 0, x < 512, y >= 0, y < 288)
+
+@fn
+def outside(x, limit) -> bool:
+    return any_of_values(x < 0, x >= limit)
+```
 
 Use `all_of` and `any_of` for short-circuit conditions. Pass the first
 condition as a value and each later condition as a zero-argument builder.
