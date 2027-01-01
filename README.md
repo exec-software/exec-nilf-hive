@@ -797,6 +797,46 @@ visit. **Keep captures private.** They contain exact source snapshots,
 assets, fingerprints and selected observations. See the
 [writer evidence decision](docs/adr/0051-persistent-writers.md).
 
+### Find every output of a recorded writer
+
+Start with one anchor, such as a sample in a diagnostic WAV. Use
+`related` to trace that value and see all recorded output ranges of
+its writers, including surviving pixels in a different asset.
+
+```sh
+python3 -m hive.provenance related tracks.hva --expect-root "$ROOT" \
+  --asset edited-audio --sample 10624 1 \
+  --as edited-cues text --as edited-frame pixel --as edited-audio sample \
+  --as edited-commands x:i32le,y:i32le,width:i32le,rgb:i32le
+```
+
+```python
+with Provenance.open("tracks.hva", expected=root) as book:
+    sample = book.view("edited-audio").sample(10624, 1)
+    kinds = {"edited-cues": "text", "edited-frame": "pixel", "edited-audio": "sample"}
+    result = book.related("edited-audio", sample, coordinates=kinds)
+    for effect in result["effects"]:
+        print(effect["asset"], effect["offset"], effect.get("first"), effect.get("last"))
+```
+
+`trace` in this result retains all paths and gaps. `effects` is the
+union for known writers. For one visit, use `outputs` with the same
+optional formats. Each requested endpoint identifies the scalar
+containing the first or last byte and the zero-based byte position
+`within` that scalar. Endpoints can be null. The byte interval always
+takes precedence, even for a partial write or an interval across rows.
+
+For a standalone archive, `view.at(offset, "text")` returns a selection
+or `None`. Other kinds are `sample`, `pixel`, `plane` and `field`.
+For fields pass `layout=` and an optional prefix length with `start=`.
+Use `python3 -m hive.views at cue.hva --expect-root "$CUE_ROOT" --offset 4324 --kind text`
+for the same lookup in an HVA1 text asset.
+
+To add a derived view offline, call `child = book.fork()`, then add
+the asset and its mappings with `child.asset` and `child.derive`. Save
+to a fresh destination before closing the parent or any input archive.
+The result has its own root. See [the coordinate decision](docs/adr/0052-related-outputs.md).
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.

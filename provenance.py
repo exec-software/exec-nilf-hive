@@ -15,7 +15,7 @@ import sys
 from .archive import DataArchive, _SEGMENT, pack_chunks
 from .data import _MAX, _index, _publish
 from .regression import MAX_REPORT_BYTES, _json
-from .views import AssetView, _select, _selectors
+from .views import AssetView, _layout, _select, _selectors
 from .visits import VisitIndex
 
 _SCHEMA = "hive.provenance.v1"
@@ -101,6 +101,20 @@ class Provenance:
     def _editable(self):
         _require(self._outer is None, "a reopened capture is read-only")
         self._ranges = None
+
+    def fork(self):
+        """Borrow this capture's assets and evidence for a new, independently pinned snapshot.
+
+        Keep the parent and any newly added views open until save completes.
+        The builder only appends edges and bindings. Existing entries are immutable.
+        """
+        other = Provenance()
+        other._assets = self._assets.copy()
+        other._runs = self._runs.copy()
+        other._edges = self._edges.copy()
+        other._evidence_bytes = self._evidence_bytes
+        other._metadata_bytes = self._metadata_bytes
+        return other
 
     def asset(self, name, view):
         """Borrow an open view through save(). Names are labels, never paths."""
@@ -322,12 +336,36 @@ class Provenance:
         for i in range(start // _SEGMENT, (start + count - 1) // _SEGMENT + 1):
             self.view(asset)._segment(i)
 
-    def outputs(self, visits, frame, hit):
-        """Find all recorded direct and derived effects of a single observed visit."""
-        self._compile()
-        _require(_name(visits) in self._runs, "unknown visit stream")
-        index, digest, _, _ = self._runs[visits]
-        site = index.site(frame, hit)
+    def _coordinates(self, coordinates):
+        """Validate explicit interpretations even when a visit emitted nothing."""
+        if coordinates is None:
+            return {}
+        _require(type(coordinates) is dict, "expected asset coordinate formats")
+        result = {}
+        for name, spec in coordinates.items():
+            self.view(name)
+            _require(type(spec) is str, "expected a coordinate kind or packed layout")
+            if spec in ("pixel", "plane", "text", "sample"):
+                result[name] = dict(kind=spec)
+            else:
+                _layout(spec)
+                result[name] = dict(kind="field", layout=spec)
+        return result
+
+    def _effects(self, writers, coordinates):
+        """Walk the dependency order once for the union of all contributing visits."""
+        formats = self._coordinates(coordinates)
+        if not writers:
+            return []
+
+        def endpoint(view, at, spec):
+            cell = view.at(at, **spec)
+            if cell is None:
+                return None
+            # A write may touch just one byte of a larger scalar.
+            return dict(selector=cell.selector, offset=cell.offset, length=cell.codec.width,
+                        within=at - cell.offset)
+
         affected, spans = {}, []
         budget = MAX_REPORT_BYTES
         for asset in self._order:
@@ -342,17 +380,31 @@ class Provenance:
                         continue
                     kind = "derived"
                 else:
-                    if (edge["visits"], edge["frame"], edge["hit"]) != (visits, frame, hit):
+                    if (edge["visits"], edge["frame"], edge["hit"]) not in writers:
                         continue
                     kind = "direct"
                 start, count = edge["offset"], edge["length"]
                 budget -= count
                 _require(budget >= 0 and len(spans) < _MAX_RESULTS, "too many recorded effects")
                 self._check_bytes(asset, start, count)
-                spans.append(dict(asset=asset, offset=start, length=count, kind=kind))
+                span = dict(asset=asset, offset=start, length=count, kind=kind)
+                if asset in formats:
+                    view, spec = self.view(asset), formats[asset]
+                    span["first"] = endpoint(view, start, spec)
+                    span["last"] = endpoint(view, start + count - 1, spec)
+                spans.append(span)
                 starts.append(start)
                 ends.append(start + count)
             affected[asset] = starts, ends
+        return spans
+
+    def outputs(self, visits, frame, hit, *, coordinates=None):
+        """Find the recorded direct and derived effects of a single observed visit."""
+        self._compile()
+        _require(_name(visits) in self._runs, "unknown visit stream")
+        index, digest, _, _ = self._runs[visits]
+        site = index.site(frame, hit)
+        spans = self._effects({(visits, frame, hit)}, coordinates)
         return dict(schema="hive.provenance-outputs.v1", status="recorded" if spans else "unknown",
                     root_sha256=self._outer.root_sha256 if self._outer else None, spans=spans,
                     visit=dict(site, visits=visits, source_sha256=digest))
@@ -390,16 +442,37 @@ class Provenance:
         _require(selection.view is self.view(name), "selection belongs to a different asset")
         return dict(self.explain(name, selection.offset, selection.codec.width), selection=selection.describe())
 
+    def related(self, name, selection, *, coordinates=None):
+        """Trace a selection and list the union of its known writers' recorded effects."""
+        trace = self.trace(name, selection)
+        writers = {(w["visits"], w["frame"], w["hit"]) for item in trace["spans"]
+                   if (w := item["writer"]) is not None}
+        return dict(schema="hive.provenance-related.v1", trace=trace,
+                    effects=self._effects(writers, coordinates))
+
+
+def _formats(args):
+    formats = {}
+    for name, spec in args.formats:
+        _require(name not in formats, "duplicate asset coordinate format")
+        formats[name] = spec
+    return formats
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("inspect", "verify", "trace", "outputs", "source", "export"):
+    for action in ("inspect", "verify", "trace", "outputs", "source", "export", "related"):
         cmd = commands.add_parser(action)
         cmd.add_argument("capture", type=Path)
         cmd.add_argument("--expect-root", required=True, help="trusted capture root SHA-256")
-        if action in ("trace", "export"):
+        if action in ("trace", "export", "related"):
             cmd.add_argument("--asset", required=True)
+        if action in ("outputs", "related"):
+            cmd.add_argument("--as", dest="formats", action="append", nargs=2, default=[],
+                             metavar=("ASSET", "FORMAT"), help="text, sample, pixel, plane or packed layout")
+        if action == "related":
+            _selectors(cmd)
         if action == "trace":
             _selectors(cmd).add_argument("--offset", type=int)
             cmd.add_argument("--length", type=int, help="number of bytes with --offset")
@@ -418,7 +491,10 @@ def main(argv=None):
             elif args.action == "verify":
                 result = book.verify()
             elif args.action == "outputs":
-                result = book.outputs(args.visits, args.frame, args.hit)
+                result = book.outputs(args.visits, args.frame, args.hit, coordinates=_formats(args))
+            elif args.action == "related":
+                selection = _select(book.view(args.asset), args)
+                result = book.related(args.asset, selection, coordinates=_formats(args))
             elif args.action == "source":
                 data = book.source(args.visits)
                 result = dict(saved=str(_publish(args.output, data)), source_sha256=sha256(data).hexdigest())
