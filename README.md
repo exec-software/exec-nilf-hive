@@ -655,6 +655,51 @@ In all three languages call `nil::std::hive::hive_data_byte(blob, pin, offset)`
 through `nil.std.hive.data`. The pin covers the HVD1 bytes and the offset
 is local to that graph. Success returns 0 through 255. Failure returns −1.
 
+### Query a sample, pixel or record field
+
+Use `hive.views` with an HVA1 archive. All coordinates are zero based.
+The SDK follows the format headers and reports a logical value together
+with each underlying segment, page and wire location. Read only trusted
+archive roots when using a receipt to make a deployment decision.
+
+```sh
+python3 -m hive.views inspect sound.hva --sample 0 1
+python3 -m hive.views inspect clip.hva --pixel 20 144 81
+python3 -m hive.views frame clip.hva --expect-root "$R" --frame 20 --format png -o still.png
+python3 -m hive.views inspect events.hva --layout tick:u32le,x:i16le,y:i16le --field 7 x
+python3 -m hive.views replace sound.hva --expect-root "$A" --sample 0 1 --value -2048 -o edit.hva
+python3 -m hive.views replay sound.hva edit.hva --expect-root "$A" --expect-other "$B" --sample 0 1
+```
+
+Here `A` and `B` are the approved roots for the original and edited
+sound. `R` identifies the video archive. Use the same selector for
+inspection, replacement and replay. Pixel values are six RGB hex digits.
+WAV samples use the integer values on disk. A record schema is a list
+of unique `name:type` pairs with no implicit padding. Use `u8`, `i8`,
+`bgr24` or an integer width of 16, 24, 32 or 64 with explicit `le` or
+`be` byte order. Use `--start N` to skip a fixed header.
+
+```python
+from hive.archive import DataArchive
+from hive.views import AssetView, pack_video
+
+with DataArchive.open("clip.hva", expected=video_root) as archive:
+    view = AssetView(archive)
+    pixel = view.pixel(20, 144, 81)
+    print(pixel.value, pixel.describe()["locations"])
+    view.frame(20).save("still.hvd")
+    edit = pixel.replace("highlight.hva", "ffc040")
+    with DataArchive.open("highlight.hva", expected=edit["root_sha256"]) as next_archive:
+        print(pixel.replay(AssetView(next_archive).pixel(20, 144, 81))["runs"])
+```
+
+`pack_video(frames, "clip.hva", count=90, fps=12)` streams BGR24
+image graphs directly to an archive. The supported media layouts are
+integer PCM WAV and single-stream uncompressed BGR24 AVI. Keep the
+archive open and stable for the view's lifetime. Replay compares a
+changed value in the same layout and requires the matched POSIX SDK.
+See [ADR 0049](docs/adr/0049-semantic-views.md) for the precise limits.
+
 ## Bytes, markup and structured data
 
 Pass bytes directly, for example `show(Path("message.txt").read_bytes())`.

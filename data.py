@@ -192,6 +192,22 @@ class DataGraph:
     def raw(self):
         return b"".join(self.span(i) for i in range(len(self._edges)))
 
+    def read(self, offset, length):
+        """Gather just the requested logical bytes, including across shared spans."""
+        _index(offset, self.size + 1, "offset")
+        _index(length, self.size - offset + 1, "length")
+        if offset == 0 and length == self.size:
+            return self.raw()
+        parts = []
+        while length:
+            index, within = divmod(offset, self._stride)
+            pos = self._start + self._edges[index] * self._stride + within
+            take = min(self._stride - within, length)
+            parts.append(self._wire[pos:pos + take])
+            length -= take
+            offset += take
+        return b"".join(parts)
+
     def inspect(self, index, *, limit=16):
         """Describe one edge and its payload's consumers without dumping the asset."""
         _index(limit, 1025, "limit")
